@@ -193,6 +193,9 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 		}
 		return nil, fmt.Errorf("unknown proxy backend %q", config.Mode)
 	}
+	if err := backend.ApplyDefaults(ctx, config); err != nil {
+		return nil, fmt.Errorf("could not initialize proxy backend: %w", err)
+	}
 	logger.Info("Using proxy backend", "backend", config.Mode)
 
 	s := &ProxyServer{
