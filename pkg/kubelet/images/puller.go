@@ -99,9 +99,9 @@ type serialImagePuller struct {
 	pullRequests chan *imagePullRequest
 }
 
-func newSerialImagePuller(imageService kubecontainer.ImageService) imagePuller {
+func newSerialImagePuller(ctx context.Context, imageService kubecontainer.ImageService) imagePuller {
 	imagePuller := &serialImagePuller{imageService, make(chan *imagePullRequest, maxImagePullRequests)}
-	go wait.Until(imagePuller.processImagePullRequests, time.Second, wait.NeverStop)
+	go wait.UntilWithContext(ctx, func(context.Context) { imagePuller.processImagePullRequests() }, time.Second)
 	return imagePuller
 }
 
