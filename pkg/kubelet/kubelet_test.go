@@ -664,7 +664,7 @@ func TestHandlePodCleanupsPerQOS(t *testing.T) {
 	require.NoError(t, kubelet.HandlePodCleanups(tCtx))
 
 	destroyCount := 0
-	err := wait.Poll(100*time.Millisecond, 10*time.Second, func() (bool, error) {
+	err := wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, 10*time.Second, false, func(context.Context) (bool, error) {
 		fakeContainerManager.PodContainerManager.Lock()
 		defer fakeContainerManager.PodContainerManager.Unlock()
 		destroyCount = 0

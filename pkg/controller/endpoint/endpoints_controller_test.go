@@ -1274,7 +1274,7 @@ func TestWaitsForAllInformersToBeSynced2(t *testing.T) {
 			time.Sleep(150 * time.Millisecond)
 			if test.shouldUpdateEndpoints {
 				// Ensure the work queue has been processed by looping for up to a second to prevent flakes.
-				wait.PollImmediate(50*time.Millisecond, 1*time.Second, func() (bool, error) {
+				_ = wait.PollUntilContextTimeout(tCtx, 50*time.Millisecond, 1*time.Second, true, func(context.Context) (bool, error) {
 					return endpoints.queue.Len() == 0, nil
 				})
 				endpointsHandler.ValidateRequestCount(t, 1)
@@ -2579,7 +2579,7 @@ func TestMultipleServiceChanges(t *testing.T) {
 	controller.onServiceUpdate(tCtx.Logger(), svc)
 
 	// Ensure the work queue has been processed by looping for up to a second to prevent flakes.
-	wait.PollImmediate(50*time.Millisecond, 1*time.Second, func() (bool, error) {
+	_ = wait.PollUntilContextTimeout(tCtx, 50*time.Millisecond, 1*time.Second, true, func(context.Context) (bool, error) {
 		return controller.queue.Len() == 0, nil
 	})
 

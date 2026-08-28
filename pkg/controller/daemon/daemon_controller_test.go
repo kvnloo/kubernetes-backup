@@ -513,7 +513,7 @@ func TestExpectationsOnRecreate(t *testing.T) {
 	waitForQueueLength := func(expected int, msg string) {
 		t.Helper()
 		i := 0
-		err = wait.PollImmediate(100*time.Millisecond, informerSyncTimeout, func() (bool, error) {
+		err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, informerSyncTimeout, true, func(context.Context) (bool, error) {
 			current := dsc.queue.Len()
 			switch {
 			case current == expected:

@@ -726,7 +726,7 @@ func (nc *Controller) monitorNodeHealth(ctx context.Context) error {
 		var currentReadyCondition *v1.NodeCondition
 		node := nodes[piece].DeepCopy()
 
-		if err := wait.PollImmediate(retrySleepTime, retrySleepTime*scheduler.NodeHealthUpdateRetry, func() (bool, error) {
+		if err := wait.PollUntilContextTimeout(ctx, retrySleepTime, retrySleepTime*scheduler.NodeHealthUpdateRetry, true, func(ctx context.Context) (bool, error) {
 			var err error
 			_, observedReadyCondition, currentReadyCondition, err = nc.tryUpdateNodeHealth(ctx, node)
 			if err == nil {

@@ -330,6 +330,7 @@ func (c *objectCache) Get(namespace, name string) (runtime.Object, error) {
 	if !c.isStopped() {
 		item.restartReflectorIfNeeded()
 	}
+	//nolint:logcheck // No context available here.
 	if err := wait.PollImmediate(10*time.Millisecond, time.Second, item.hasSynced); err != nil {
 		return nil, fmt.Errorf("failed to sync %s cache: %v", c.groupResource.String(), err)
 	}

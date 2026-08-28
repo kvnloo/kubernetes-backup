@@ -17,6 +17,7 @@ limitations under the License.
 package certificate
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -208,7 +209,7 @@ func TestRotateShutsDownConnections(t *testing.T) {
 	// its connections to the server.
 	m.setCurrent(client2CertData.certificate)
 
-	err = wait.PollImmediate(time.Millisecond*50, wait.ForeverTestTimeout, func() (done bool, err error) {
+	err = wait.PollUntilContextTimeout(tCtx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (done bool, err error) {
 		client.Get().Do(tCtx)
 		if firstCertSerial.Cmp(lastSerialNumber()) != 0 {
 			// The certificate changed!
