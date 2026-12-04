@@ -2139,7 +2139,8 @@ func TestNewWatchEventDecoder(t *testing.T) {
 				"sendInitialEvents": {tt.sendInitialEvents},
 			}}
 			stream := streaming.NewDecoder(io.NopCloser(strings.NewReader("")), scheme.Codecs.UniversalDecoder())
-			decoder := r.newWatchEventDecoder(stream, scheme.Codecs.UniversalDecoder())
+			logger, _ := ktesting.NewTestContext(t)
+			decoder := r.newWatchEventDecoder(logger, stream, scheme.Codecs.UniversalDecoder())
 			t.Cleanup(decoder.Close)
 
 			if tt.wantConcurrent {
