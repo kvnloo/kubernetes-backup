@@ -171,13 +171,6 @@ func (r *runner) List() ([]*Counter, error) {
 	return counters, err
 }
 
-var ErrObjectNotFound = errors.New("object not found")
-var ErrObjectAlreadyExists = errors.New("object already exists")
-var ErrNameExceedsMaxLength = fmt.Errorf("object name exceeds the maximum allowed length of %d characters", MaxLength)
-var ErrEmptyName = errors.New("object name cannot be empty")
-var ErrUnexpected = errors.New("unexpected error")
-var ErrNotSupported = errors.New("nfacct sub-system not available")
-
 func handleError(err error) error {
 	switch {
 	case err == nil:
