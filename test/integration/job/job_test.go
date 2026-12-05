@@ -265,6 +265,159 @@ func TestJobPodFailurePolicyWithFailedPodDeletedDuringControllerRestart(t *testi
 	validateNoOrphanPodsWithFinalizers(ctx, t, cs, jobObj)
 }
 
+// TestJobPodFailurePolicyForPodsDeletedByJobController verifies that FailJob
+// rules are not applied to Pods deleted by the Job controller itself, on
+// suspend or when lowering parallelism, even if their exit code matches.
+func TestJobPodFailurePolicyForPodsDeletedByJobController(t *testing.T) {
+	// Keeps the Pods deleted by the Job controller, so that it observes their
+	// terminal status, as in the window before kubelet removes the Pod.
+	const blockDeletionFinalizerForTest = "fake.example.com/blockDeletion"
+	t.Cleanup(setDurationDuringTest(&jobcontroller.SyncJobBatchPeriod, fastSyncJobBatchPeriod))
+
+	testCases := map[string]struct {
+		parallelism int32
+		completions int32
+		// deletePods makes the Job controller delete the Pods.
+		deletePods       func(*batchv1.Job)
+		wantActive       int
+		resume           func(*batchv1.Job)
+		wantActiveResume int
+	}{
+		"suspended Job": {
+			parallelism:      1,
+			completions:      1,
+			deletePods:       func(j *batchv1.Job) { j.Spec.Suspend = new(true) },
+			wantActive:       0,
+			resume:           func(j *batchv1.Job) { j.Spec.Suspend = new(false) },
+			wantActiveResume: 1,
+		},
+		"lowered parallelism": {
+			parallelism: 2,
+			completions: 4,
+			deletePods:  func(j *batchv1.Job) { j.Spec.Parallelism = ptr.To[int32](1) },
+			wantActive:  1,
+		},
+	}
+	closeFn, restConfig, clientSet, ns := setup(t, "pod-failure-policy-deleted-pods")
+	t.Cleanup(closeFn)
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := startJobControllerAndWaitForCaches(t, restConfig)
+			t.Cleanup(cancel)
+			t.Cleanup(func() {
+				if err := removePodsFinalizers(ctx, clientSet, ns.Name, []string{blockDeletionFinalizerForTest}); err != nil {
+					t.Errorf("Failed to remove the Pod finalizers: %v", err)
+				}
+			})
+
+			jobObj, err := createJobWithDefaults(ctx, clientSet, ns.Name, &batchv1.Job{
+				Spec: batchv1.JobSpec{
+					Parallelism: new(tc.parallelism),
+					Completions: new(tc.completions),
+					Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Finalizers: []string{blockDeletionFinalizerForTest},
+						},
+					},
+					PodFailurePolicy: &batchv1.PodFailurePolicy{
+						Rules: []batchv1.PodFailurePolicyRule{
+							{
+								Action: batchv1.PodFailurePolicyActionFailJob,
+								OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+									Operator: batchv1.PodFailurePolicyOnExitCodesOpIn,
+									Values:   []int32{143},
+								},
+							},
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Failed to create Job: %v", err)
+			}
+			validateJobPodsStatus(ctx, t, clientSet, jobObj, "", podsByStatus{
+				Active:      int(tc.parallelism),
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](0),
+			})
+
+			jobClient := clientSet.BatchV1().Jobs(ns.Name)
+			if _, err := updateJob(ctx, jobClient, jobObj.Name, tc.deletePods); err != nil {
+				t.Fatalf("Failed to update Job: %v", err)
+			}
+			wantTerminating := int(tc.parallelism) - tc.wantActive
+			validateJobsPodsStatusOnly(ctx, t, clientSet, jobObj, "after the Job controller deleted Pods", podsByStatus{
+				Active:      tc.wantActive,
+				Ready:       ptr.To[int32](0),
+				Terminating: new(int32(wantTerminating)),
+			})
+
+			// The deleted Pods fail with the exit code matching the FailJob rule.
+			pods, err := clientSet.CoreV1().Pods(ns.Name).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				t.Fatalf("Failed to list Pods: %v", err)
+			}
+			var deletedPods []v1.Pod
+			for _, pod := range pods.Items {
+				if metav1.IsControlledBy(&pod, jobObj) && pod.DeletionTimestamp != nil {
+					pod.Status = v1.PodStatus{
+						Phase: v1.PodFailed,
+						ContainerStatuses: []v1.ContainerStatus{
+							{
+								Name: "foo",
+								State: v1.ContainerState{
+									Terminated: &v1.ContainerStateTerminated{
+										ExitCode: 143,
+									},
+								},
+							},
+						},
+					}
+					deletedPods = append(deletedPods, pod)
+				}
+			}
+			if len(deletedPods) != wantTerminating {
+				t.Fatalf("Found %d Pods deleted by the Job controller, want %d", len(deletedPods), wantTerminating)
+			}
+			if _, err := updatePodStatuses(ctx, clientSet, deletedPods); err != nil {
+				t.Fatalf("Failed to update Pod statuses: %v", err)
+			}
+
+			// Terminating drops to 0 once the Job controller observes the failed Pods.
+			validateJobsPodsStatusOnly(ctx, t, clientSet, jobObj, "after the deleted Pods failed", podsByStatus{
+				Active:      tc.wantActive,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](0),
+			})
+			validateJobNotFailing := func() {
+				t.Helper()
+				gotJob, err := jobClient.Get(ctx, jobObj.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("Failed to get Job: %v", err)
+				}
+				for _, cType := range []batchv1.JobConditionType{batchv1.JobFailureTarget, batchv1.JobFailed} {
+					if getJobConditionStatus(ctx, gotJob, cType) == v1.ConditionTrue {
+						t.Errorf("Unexpected Job condition %q, conditions: %v", cType, gotJob.Status.Conditions)
+					}
+				}
+			}
+			validateJobNotFailing()
+
+			if tc.resume != nil {
+				if _, err := updateJob(ctx, jobClient, jobObj.Name, tc.resume); err != nil {
+					t.Fatalf("Failed to update Job: %v", err)
+				}
+				validateJobsPodsStatusOnly(ctx, t, clientSet, jobObj, "after resuming the Job", podsByStatus{
+					Active:      tc.wantActiveResume,
+					Ready:       ptr.To[int32](0),
+					Terminating: ptr.To[int32](0),
+				})
+				validateJobNotFailing()
+			}
+		})
+	}
+}
+
 // TestJobPodFailurePolicy tests handling of pod failures with respect to the
 // configured pod failure policy rules
 func TestJobPodFailurePolicy(t *testing.T) {

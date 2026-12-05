@@ -1736,6 +1736,10 @@ func getFailJobMessage(job *batch.Job, pods []*v1.Pod) *string {
 		return nil
 	}
 	for _, p := range pods {
+		// Skip pods deleted by the Job controller (suspend, scale down).
+		if !hasJobTrackingFinalizer(p) && p.DeletionTimestamp != nil {
+			continue
+		}
 		if isPodFailed(p, job) {
 			jobFailureMessage, _, _ := matchPodFailurePolicy(job.Spec.PodFailurePolicy, p)
 			if jobFailureMessage != nil {
