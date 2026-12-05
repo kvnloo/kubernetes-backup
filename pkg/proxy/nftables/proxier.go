@@ -327,11 +327,11 @@ func (proxier *Proxier) rejectsLocalhostNodePort(protocol v1.Protocol) bool {
 type servicePortInfo struct {
 	*proxy.BaseServicePortInfo
 	// The following fields are computed and stored for performance reasons.
-	nameString             string
-	clusterPolicyChainName string
-	localPolicyChainName   string
-	externalChainName      string
-	firewallChainName      string
+	nameString                string
+	clusterEndpointsChainName string
+	localEndpointsChainName   string
+	externalChainName         string
+	firewallChainName         string
 }
 
 // returns a new proxy.ServicePort which abstracts a serviceInfo
@@ -344,9 +344,9 @@ func newServiceInfo(port *v1.ServicePort, service *v1.Service, bsvcPortInfo *pro
 	svcPort.nameString = svcPortName.String()
 
 	chainNameBase := servicePortChainNameBase(&svcPortName, strings.ToLower(string(svcPort.Protocol())))
-	svcPort.clusterPolicyChainName = servicePortPolicyClusterChainNamePrefix + chainNameBase
-	svcPort.localPolicyChainName = servicePortPolicyLocalChainNamePrefix + chainNameBase
-	svcPort.externalChainName = serviceExternalChainNamePrefix + chainNameBase
+	svcPort.clusterEndpointsChainName = servicePortClusterEndpointsChainNamePrefix + chainNameBase
+	svcPort.localEndpointsChainName = servicePortLocalEndpointsChainNamePrefix + chainNameBase
+	svcPort.externalChainName = servicePortExternalChainNamePrefix + chainNameBase
 	svcPort.firewallChainName = servicePortFirewallChainNamePrefix + chainNameBase
 
 	return svcPort
@@ -895,12 +895,13 @@ const (
 )
 
 const (
-	servicePortPolicyClusterChainNamePrefix = "service-"
-	servicePortPolicyLocalChainNamePrefix   = "local-"
-	serviceExternalChainNamePrefix          = "external-"
-	servicePortEndpointChainNamePrefix      = "endpoint-"
-	servicePortEndpointAffinityNamePrefix   = "affinity-"
-	servicePortFirewallChainNamePrefix      = "firewall-"
+	servicePortClusterEndpointsChainNamePrefix = "service-"
+	servicePortLocalEndpointsChainNamePrefix   = "local-"
+	servicePortExternalChainNamePrefix         = "external-"
+	servicePortFirewallChainNamePrefix         = "firewall-"
+
+	servicePortEndpointChainNamePrefix    = "endpoint-"
+	servicePortEndpointAffinityNamePrefix = "affinity-"
 )
 
 // hashAndTruncate prefixes name with a hash of itself and then truncates to
@@ -1313,53 +1314,48 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 		}
 
-		// clusterPolicyChain contains the endpoints used with "Cluster" traffic policy
-		clusterPolicyChain := svcInfo.clusterPolicyChainName
-		usesClusterPolicyChain := len(clusterEndpoints) > 0 && svcInfo.UsesClusterEndpoints()
-		if usesClusterPolicyChain {
-			ensureChain(clusterPolicyChain, tx, activeChains, skipServiceUpdate)
+		// clusterEndpointsChain ("service-XXXXXX") and localEndpointsChain
+		// ("local-XXXXXX") contain the rules to dispatch traffic to the endpoints
+		// for services with cluster/local traffic policy, including handling
+		// session affinity.
+		clusterEndpointsChain := svcInfo.clusterEndpointsChainName
+		usesClusterEndpoints := len(clusterEndpoints) > 0 && svcInfo.UsesClusterEndpoints()
+		if usesClusterEndpoints {
+			ensureChain(clusterEndpointsChain, tx, activeChains, skipServiceUpdate)
+		}
+		localEndpointsChain := svcInfo.localEndpointsChainName
+		usesLocalEndpoints := len(localEndpoints) > 0 && svcInfo.UsesLocalEndpoints()
+		if usesLocalEndpoints {
+			ensureChain(localEndpointsChain, tx, activeChains, skipServiceUpdate)
 		}
 
-		// localPolicyChain contains the endpoints used with "Local" traffic policy
-		localPolicyChain := svcInfo.localPolicyChainName
-		usesLocalPolicyChain := len(localEndpoints) > 0 && svcInfo.UsesLocalEndpoints()
-		if usesLocalPolicyChain {
-			ensureChain(localPolicyChain, tx, activeChains, skipServiceUpdate)
-		}
-
-		// internalPolicyChain is the chain containing the endpoints for
-		// "internal" (ClusterIP) traffic. internalTrafficChain is the chain that
-		// internal traffic is routed to (which is always the same as
-		// internalPolicyChain). hasInternalEndpoints is true if we should
-		// generate rules pointing to internalTrafficChain, or false if there are
-		// no available internal endpoints.
-		internalPolicyChain := clusterPolicyChain
+		// internalEndpointsChain and externalEndpointsChain are the chains
+		// containing the endpoints for "internal" (ClusterIP) and "external"
+		// (NodePort, LoadBalancer, and ExternalIP) traffic, based on the traffic
+		// policies.
+		internalEndpointsChain := clusterEndpointsChain
 		hasInternalEndpoints := hasEndpoints
 		if svcInfo.InternalPolicyLocal() {
-			internalPolicyChain = localPolicyChain
+			internalEndpointsChain = localEndpointsChain
 			if len(localEndpoints) == 0 {
 				hasInternalEndpoints = false
 			}
 		}
-		internalTrafficChain := internalPolicyChain
-
-		// Similarly, externalPolicyChain is the chain containing the endpoints
-		// for "external" (NodePort, LoadBalancer, and ExternalIP) traffic.
-		// externalTrafficChain is the chain that external traffic is routed to
-		// (which is always the service's "EXT" chain). hasExternalEndpoints is
-		// true if there are endpoints that will be reached by external traffic.
-		// (But we may still have to generate externalTrafficChain even if there
-		// are no external endpoints, to ensure that the short-circuit rules for
-		// local traffic are set up.)
-		externalPolicyChain := clusterPolicyChain
+		externalEndpointsChain := clusterEndpointsChain
 		hasExternalEndpoints := hasEndpoints
 		if svcInfo.ExternalPolicyLocal() {
-			externalPolicyChain = localPolicyChain
+			externalEndpointsChain = localEndpointsChain
 			if len(localEndpoints) == 0 {
 				hasExternalEndpoints = false
 			}
 		}
-		externalTrafficChain := svcInfo.externalChainName // eventually jumps to externalPolicyChain
+
+		// internalTrafficChain and externalTrafficChain are the chains the
+		// traffic is first dispatched to from the service maps. External traffic
+		// must first go to a pre-processing chain ("external-XXXXXX"), but
+		// clusterIP traffic can be dispatched directly to the endpoints chain.
+		internalTrafficChain := internalEndpointsChain
+		externalTrafficChain := svcInfo.externalChainName
 
 		// usesExternalTrafficChain is based on hasEndpoints, not hasExternalEndpoints,
 		// because we need the local-traffic-short-circuiting rules even when there
@@ -1596,7 +1592,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		// Set up external traffic handling (if any "external" destinations are
 		// enabled). All captured traffic for all external destinations should
 		// jump to externalTrafficChain, which will handle some special cases and
-		// then jump to externalPolicyChain.
+		// then jump to externalEndpointsChain.
 		if usesExternalTrafficChain {
 			if !svcInfo.ExternalPolicyLocal() {
 				// If we are using non-local endpoints we need to masquerade,
@@ -1621,7 +1617,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						Chain: externalTrafficChain,
 						Rule: knftables.Concat(
 							proxier.localDetector.IfLocalNFT(),
-							"goto", clusterPolicyChain,
+							"goto", clusterEndpointsChain,
 						),
 						Comment: ptr.To("short-circuit pod traffic"),
 					})
@@ -1646,7 +1642,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 					Chain: externalTrafficChain,
 					Rule: knftables.Concat(
 						"fib", "saddr", "type", "local",
-						"goto", clusterPolicyChain,
+						"goto", clusterEndpointsChain,
 					),
 					Comment: ptr.To("short-circuit local traffic"),
 				})
@@ -1657,7 +1653,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				tx.Add(&knftables.Rule{
 					Chain: externalTrafficChain,
 					Rule: knftables.Concat(
-						"goto", externalPolicyChain,
+						"goto", externalEndpointsChain,
 					),
 				})
 			}
@@ -1732,18 +1728,18 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 		// Write the endpoint rules and/or chains
 		if !serviceUsesAffinity {
-			if usesClusterPolicyChain {
-				proxier.writeServiceToEndpointDNATs(tx, svcInfo, clusterPolicyChain, clusterEndpoints)
+			if usesClusterEndpoints {
+				proxier.writeServiceToEndpointDNATs(tx, svcInfo, clusterEndpointsChain, clusterEndpoints)
 			}
-			if usesLocalPolicyChain {
-				proxier.writeServiceToEndpointDNATs(tx, svcInfo, localPolicyChain, localEndpoints)
+			if usesLocalEndpoints {
+				proxier.writeServiceToEndpointDNATs(tx, svcInfo, localEndpointsChain, localEndpoints)
 			}
 		} else {
-			if usesClusterPolicyChain {
-				proxier.writeServiceToEndpointJumps(tx, svcInfo, clusterPolicyChain, clusterEndpoints)
+			if usesClusterEndpoints {
+				proxier.writeServiceToEndpointJumps(tx, svcInfo, clusterEndpointsChain, clusterEndpoints)
 			}
-			if usesLocalPolicyChain {
-				proxier.writeServiceToEndpointJumps(tx, svcInfo, localPolicyChain, localEndpoints)
+			if usesLocalEndpoints {
+				proxier.writeServiceToEndpointJumps(tx, svcInfo, localEndpointsChain, localEndpoints)
 			}
 
 			// And generate the per-endpoint chains and affinity sets
