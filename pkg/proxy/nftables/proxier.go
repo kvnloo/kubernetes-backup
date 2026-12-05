@@ -76,6 +76,10 @@ const (
 	serviceIPsMap       = "service-ips"
 	serviceNodePortsMap = "service-nodeports"
 
+	// service affinity
+	serviceIPAffinityCheckMap       = "service-ip-affinity-check"
+	serviceNodePortAffinityCheckMap = "service-nodeport-affinity-check"
+
 	// set of IPs that accept NodePort traffic
 	nodePortIPsSet = "nodeport-ips"
 
@@ -198,13 +202,15 @@ type Proxier struct {
 	logger         klog.Logger
 	logRateLimiter *rate.Limiter
 
-	clusterIPs          *nftElementStorage
-	serviceIPs          *nftElementStorage
-	firewallIPs         *nftElementStorage
-	noEndpointServices  *nftElementStorage
-	noEndpointNodePorts *nftElementStorage
-	serviceNodePorts    *nftElementStorage
-	hairpinConnections  *nftElementStorage
+	clusterIPs                   *nftElementStorage
+	serviceIPs                   *nftElementStorage
+	serviceIPAffinityCheck       *nftElementStorage
+	firewallIPs                  *nftElementStorage
+	noEndpointServices           *nftElementStorage
+	noEndpointNodePorts          *nftElementStorage
+	serviceNodePorts             *nftElementStorage
+	serviceNodePortAffinityCheck *nftElementStorage
+	hairpinConnections           *nftElementStorage
 
 	// localhostNodePortRejects holds the (proto . port) keys of localhost NodePorts
 	// that kube-proxy rejects rather than serving.
@@ -253,36 +259,39 @@ func NewProxier(ctx context.Context,
 	minSyncPeriod := config.MinSyncPeriod.Duration
 
 	proxier := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		syncPeriod:               syncPeriod,
-		nftables:                 nft,
-		masqueradeAll:            config.Linux.MasqueradeAll,
-		masqueradeMark:           masqueradeMark,
-		masqueradeRule:           fmt.Sprintf("mark set mark or %s", masqueradeMark),
-		conntrack:                conntrack.New(),
-		localDetector:            localDetector,
-		nodeName:                 nodeName,
-		nodeIP:                   nodeIP,
-		serviceHealthServer:      serviceHealthServer,
-		healthzServer:            healthzServer,
-		nodePortAddresses:        nodePortAddresses,
-		networkInterfacer:        proxyutil.RealNetwork{},
-		staleChains:              make(map[string]time.Time),
-		logger:                   logger,
-		logRateLimiter:           rate.NewLimiter(rate.Every(24*time.Hour), 1),
-		clusterIPs:               newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:               newNFTElementStorage("map", serviceIPsMap),
-		firewallIPs:              newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:       newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts:      newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:         newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnections:       newNFTElementStorage("set", hairpinConnectionsSet),
-		localhostNodePortRejects: newNFTElementStorage("map", localhostNodePortRejectMap),
+		ipFamily:            ipFamily,
+		svcPortMap:          make(proxy.ServicePortMap),
+		serviceChanges:      proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
+		endpointsMap:        make(proxy.EndpointsMap),
+		endpointsChanges:    proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
+		needFullSync:        true,
+		syncPeriod:          syncPeriod,
+		nftables:            nft,
+		masqueradeAll:       config.Linux.MasqueradeAll,
+		masqueradeMark:      masqueradeMark,
+		masqueradeRule:      fmt.Sprintf("mark set mark or %s", masqueradeMark),
+		conntrack:           conntrack.New(),
+		localDetector:       localDetector,
+		nodeName:            nodeName,
+		nodeIP:              nodeIP,
+		serviceHealthServer: serviceHealthServer,
+		healthzServer:       healthzServer,
+		nodePortAddresses:   nodePortAddresses,
+		networkInterfacer:   proxyutil.RealNetwork{},
+		staleChains:         make(map[string]time.Time),
+		logger:              logger,
+		logRateLimiter:      rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		clusterIPs:                   newNFTElementStorage("set", clusterIPsSet),
+		serviceIPs:                   newNFTElementStorage("map", serviceIPsMap),
+		serviceIPAffinityCheck:       newNFTElementStorage("map", serviceIPAffinityCheckMap),
+		firewallIPs:                  newNFTElementStorage("map", firewallIPsMap),
+		noEndpointServices:           newNFTElementStorage("map", noEndpointServicesMap),
+		noEndpointNodePorts:          newNFTElementStorage("map", noEndpointNodePortsMap),
+		serviceNodePorts:             newNFTElementStorage("map", serviceNodePortsMap),
+		serviceNodePortAffinityCheck: newNFTElementStorage("map", serviceNodePortAffinityCheckMap),
+		hairpinConnections:           newNFTElementStorage("set", hairpinConnectionsSet),
+		localhostNodePortRejects:     newNFTElementStorage("map", localhostNodePortRejectMap),
 	}
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {
@@ -685,9 +694,19 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP traffic"),
 	})
 	tx.Add(&knftables.Map{
+		Name:    serviceIPAffinityCheckMap,
+		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
+		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP affinity checks"),
+	})
+	tx.Add(&knftables.Map{
 		Name:    serviceNodePortsMap,
 		Type:    "inet_proto . inet_service : verdict",
 		Comment: ptr.To("NodePort traffic"),
+	})
+	tx.Add(&knftables.Map{
+		Name:    serviceNodePortAffinityCheckMap,
+		Type:    "inet_proto . inet_service : verdict",
+		Comment: ptr.To("NodePort affinity checks"),
 	})
 
 	if proxier.masqueradeAll {
@@ -720,7 +739,22 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Chain: servicesChain,
 		Rule: knftables.Concat(
 			ipX, "daddr", ".", "meta l4proto", ".", "th dport",
+			"vmap", "@", serviceIPAffinityCheckMap,
+		),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: servicesChain,
+		Rule: knftables.Concat(
+			ipX, "daddr", ".", "meta l4proto", ".", "th dport",
 			"vmap", "@", serviceIPsMap,
+		),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: servicesChain,
+		Rule: knftables.Concat(
+			nodePortMatchExpression,
+			"meta l4proto . th dport",
+			"vmap", "@", serviceNodePortAffinityCheckMap,
 		),
 	})
 	tx.Add(&knftables.Rule{
@@ -735,10 +769,12 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	// read or flush containers
 	proxier.clusterIPs.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.serviceIPs.readOrReset(tx, proxier.nftables, proxier.logger)
+	proxier.serviceIPAffinityCheck.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.firewallIPs.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.noEndpointServices.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.noEndpointNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.serviceNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
+	proxier.serviceNodePortAffinityCheck.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.hairpinConnections.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.localhostNodePortRejects.readOrReset(tx, proxier.nftables, proxier.logger)
 }
@@ -1396,6 +1432,19 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			Key: []string{svcInfo.ClusterIP().String()},
 		})
 		if hasInternalEndpoints {
+			if serviceUsesAffinity {
+				proxier.serviceIPAffinityCheck.ensureElem(tx, &knftables.Element{
+					Map: serviceIPAffinityCheckMap,
+					Key: []string{
+						svcInfo.ClusterIP().String(),
+						protocol,
+						strconv.Itoa(svcInfo.Port()),
+					},
+					Value: []string{
+						fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+					},
+				})
+			}
 			proxier.serviceIPs.ensureElem(tx, &knftables.Element{
 				Map: serviceIPsMap,
 				Key: []string{
@@ -1426,6 +1475,19 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		// Capture externalIPs.
 		for _, externalIP := range svcInfo.ExternalIPs() {
 			if hasEndpoints {
+				if serviceUsesAffinity {
+					proxier.serviceIPAffinityCheck.ensureElem(tx, &knftables.Element{
+						Map: serviceIPAffinityCheckMap,
+						Key: []string{
+							externalIP.String(),
+							protocol,
+							strconv.Itoa(svcInfo.Port()),
+						},
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+				}
 				// Send traffic bound for external IPs to the "external
 				// destinations" chain.
 				proxier.serviceIPs.ensureElem(tx, &knftables.Element{
@@ -1468,6 +1530,19 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		// Capture load-balancer ingress.
 		for _, lbip := range svcInfo.LoadBalancerVIPs() {
 			if hasEndpoints {
+				if serviceUsesAffinity {
+					proxier.serviceIPAffinityCheck.ensureElem(tx, &knftables.Element{
+						Map: serviceIPAffinityCheckMap,
+						Key: []string{
+							lbip.String(),
+							protocol,
+							strconv.Itoa(svcInfo.Port()),
+						},
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+				}
 				proxier.serviceIPs.ensureElem(tx, &knftables.Element{
 					Map: serviceIPsMap,
 					Key: []string{
@@ -1549,6 +1624,18 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				})
 			}
 			if hasEndpoints {
+				if serviceUsesAffinity {
+					proxier.serviceNodePortAffinityCheck.ensureElem(tx, &knftables.Element{
+						Map: serviceNodePortAffinityCheckMap,
+						Key: []string{
+							protocol,
+							strconv.Itoa(svcInfo.NodePort()),
+						},
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+				}
 				// Jump to the external destination chain.  For better or for
 				// worse, nodeports are not subject to loadBalancerSourceRanges,
 				// and we can't change that.
@@ -1800,10 +1887,12 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 	proxier.clusterIPs.cleanupLeftoverKeys(tx)
 	proxier.serviceIPs.cleanupLeftoverKeys(tx)
+	proxier.serviceIPAffinityCheck.cleanupLeftoverKeys(tx)
 	proxier.firewallIPs.cleanupLeftoverKeys(tx)
 	proxier.noEndpointServices.cleanupLeftoverKeys(tx)
 	proxier.noEndpointNodePorts.cleanupLeftoverKeys(tx)
 	proxier.serviceNodePorts.cleanupLeftoverKeys(tx)
+	proxier.serviceNodePortAffinityCheck.cleanupLeftoverKeys(tx)
 	proxier.hairpinConnections.cleanupLeftoverKeys(tx)
 	proxier.localhostNodePortRejects.cleanupLeftoverKeys(tx)
 
@@ -1924,14 +2013,6 @@ func (proxier *Proxier) writeServiceToEndpointJumps(tx *knftables.Transaction, s
 	if proxier.ipFamily == v1.IPv6Protocol {
 		ipX = "ip6"
 	}
-
-	// Check for existing affinity
-	tx.Add(&knftables.Rule{
-		Chain: svcChain,
-		Rule: knftables.Concat(
-			"jump", svcInfo.affinityCheckChainName,
-		),
-	})
 
 	var elements []string
 	// Write the affinity rules, construct the vmap elements
