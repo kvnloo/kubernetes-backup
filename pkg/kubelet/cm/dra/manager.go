@@ -364,6 +364,13 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 				if claimInfo.ClaimUID != resourceClaim.UID {
 					return fmt.Errorf("old ResourceClaim with same name %s and different UID %s still exists (previous pod force-deleted?!)", resourceClaim.Name, claimInfo.ClaimUID)
 				}
+				// The claim can be deallocated and allocated again without
+				// getting a new UID (pod force-deleted, ReservedFor cleaned up
+				// while kubelet still has it prepared). The cached entry then
+				// describes devices that are no longer allocated.
+				if !claimInfo.matchesAllocation(infos[i].claimInfo.AllocationHash) {
+					return fmt.Errorf("ResourceClaim %s was allocated again while still prepared for the old allocation (previous pod force-deleted?!)", resourceClaim.Name)
+				}
 				// Reject attaching a new pod to a claim if unprepareResources
 				// has already started as cache entry will be deleted when resources
 				// are fully unprepared.

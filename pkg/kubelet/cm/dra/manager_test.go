@@ -1486,6 +1486,116 @@ func TestPrepareResourcesAfterRestartIsIdempotent(t *testing.T) {
 		"checkpoint must hold the device from the re-prepare response")
 }
 
+// TestPrepareResourcesWithReallocatedClaim covers a claim that keeps its UID
+// but gets a new allocation while kubelet still has it prepared, which
+// happens when the pod using it is force-deleted. The new pod must not be
+// handed the devices of the old allocation.
+func TestPrepareResourcesWithReallocatedClaim(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+	fakeKubeClient := fake.NewClientset()
+	stateDir := t.TempDir()
+
+	firstPod := genTestPodWithClaims(claimName)
+	secondPod := genTestPodWithClaims(claimName)
+	claim := genTestClaim(claimName, driverName, deviceName, string(firstPod.UID))
+	claim.Status.ReservedFor = append(claim.Status.ReservedFor,
+		resourceapi.ResourceClaimConsumerReference{UID: secondPod.UID})
+	_, err := fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, genPrepareResourcesResponse(claim.UID), nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	startManager := func() *Manager {
+		t.Helper()
+		m, err := NewManager(logger, fakeKubeClient, stateDir)
+		require.NoError(t, err)
+		m.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+		require.NoError(t, m.GetWatcherHandler().RegisterPlugin(
+			tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+		return m
+	}
+	manager := startManager()
+	defer func() { manager.Stop() }()
+
+	require.NoError(t, manager.PrepareResources(tCtx, firstPod))
+	require.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+
+	t.Run("same allocation is reused", func(t *testing.T) {
+		require.NoError(t, manager.PrepareResources(tCtx, secondPod))
+		assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load(),
+			"claim with unchanged allocation must not be prepared again")
+		info, ok := manager.cache.get(claimName, namespace)
+		require.True(t, ok)
+		info.deletePodReference(secondPod.UID)
+	})
+
+	// Same UID, different device.
+	reallocated := claim.DeepCopy()
+	reallocated.Status.Allocation.Devices.Results[0].Device = "other-device"
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Update(tCtx, reallocated, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	t.Run("reallocated claim is rejected", func(t *testing.T) {
+		err := manager.PrepareResources(tCtx, secondPod)
+		require.ErrorContains(t, err, "allocated again")
+		assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+		info, ok := manager.cache.get(claimName, namespace)
+		require.True(t, ok)
+		assert.False(t, info.hasPodReference(secondPod.UID), "rejected pod must not be attached to the old entry")
+	})
+
+	t.Run("new allocation is prepared once the old one is unprepared", func(t *testing.T) {
+		require.NoError(t, manager.UnprepareResources(tCtx, firstPod))
+		require.NoError(t, manager.PrepareResources(tCtx, secondPod))
+		assert.Equal(t, uint32(2), draServerInfo.server.prepareResourceCalls.Load())
+		info, ok := manager.cache.get(claimName, namespace)
+		require.True(t, ok)
+		wantHash, err := hashAllocation(reallocated.Status.Allocation)
+		require.NoError(t, err)
+		assert.Equal(t, wantHash, info.AllocationHash)
+	})
+}
+
+// TestPrepareResourcesWithCheckpointWithoutAllocationHash checks that an entry
+// restored from a checkpoint written before AllocationHash existed is still
+// matched by UID only, as before.
+func TestPrepareResourcesWithCheckpointWithoutAllocationHash(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+	fakeKubeClient := fake.NewClientset()
+	stateDir := t.TempDir()
+
+	pod := genTestPodWithClaims(claimName)
+	claim := genTestClaim(claimName, driverName, "other-device", string(pod.UID))
+	_, err := fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Write the checkpoint through the cache, without the hash.
+	old, err := newClaimInfoCache(stateDir, draManagerStateFileName)
+	require.NoError(t, err)
+	info := genTestClaimInfo(claim.UID, []string{"old-pod-uid"}, true, nil)
+	require.Empty(t, info.AllocationHash)
+	old.add(info)
+	require.NoError(t, old.syncToCheckpoint())
+
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, genPrepareResourcesResponse(claim.UID), nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	manager, err := NewManager(logger, fakeKubeClient, stateDir)
+	require.NoError(t, err)
+	defer manager.Stop()
+	manager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+	require.NoError(t, manager.GetWatcherHandler().RegisterPlugin(
+		tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+
+	restored, ok := manager.cache.get(claimName, namespace)
+	require.True(t, ok)
+	require.Empty(t, restored.AllocationHash)
+	require.NoError(t, manager.PrepareResources(tCtx, pod))
+}
+
 // TestPrepareResourcesWithUnpreparingClaim is a regression test for the race
 // where reconcileLoop-initiated (or otherwise concurrent) unprepareResources
 // has committed to calling NodeUnprepareResources on a claim, released the

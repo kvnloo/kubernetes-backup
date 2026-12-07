@@ -17,6 +17,9 @@ limitations under the License.
 package dra
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -80,7 +83,30 @@ func newClaimInfoFromClaim(claim *resourceapi.ResourceClaim) (*ClaimInfo, error)
 		},
 		prepared: false,
 	}
+	info.AllocationHash, err = hashAllocation(claim.Status.Allocation)
+	if err != nil {
+		return nil, err
+	}
 	return info, nil
+}
+
+// hashAllocation returns a stable fingerprint of a claim allocation. It is
+// stored instead of the driver's response because that gets replaced after
+// NodePrepareResources succeeds.
+func hashAllocation(allocation *resourceapi.AllocationResult) (string, error) {
+	data, err := json.Marshal(allocation)
+	if err != nil {
+		return "", fmt.Errorf("hash allocation: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// matchesAllocation reports whether the entry was created for the given
+// allocation hash. Entries restored from checkpoints without a hash match
+// anything, to keep the old UID-only behavior for them.
+func (info *ClaimInfo) matchesAllocation(hash string) bool {
+	return info.AllocationHash == "" || info.AllocationHash == hash
 }
 
 func computeDriverStates(claim *resourceapi.ResourceClaim) (map[string]state.DriverState, error) {

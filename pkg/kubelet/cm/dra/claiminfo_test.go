@@ -149,6 +149,11 @@ func TestNewClaimInfoFromClaim(t *testing.T) {
 			if err != nil {
 				t.Errorf("Unexpected error: %v", err)
 			}
+			wantHash, err := hashAllocation(test.claim.Status.Allocation)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			test.expectedResult.AllocationHash = wantHash
 			if !reflect.DeepEqual(test.expectedResult, result) {
 				t.Errorf("Expected %+v, but got %+v", test.expectedResult, result)
 			}
