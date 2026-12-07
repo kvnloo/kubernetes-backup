@@ -166,7 +166,7 @@ func (m *Stub) Start(ctx context.Context) error {
 	}()
 
 	var lastDialErr error
-	wait.PollImmediate(1*time.Second, 10*time.Second, func() (bool, error) {
+	_ = wait.PollUntilContextTimeout(ctx, 1*time.Second, 10*time.Second, true, func(ctx context.Context) (bool, error) {
 		var conn *grpc.ClientConn
 		_, conn, lastDialErr = dial(ctx, m.socket)
 		if lastDialErr != nil {
