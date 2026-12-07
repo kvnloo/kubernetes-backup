@@ -77,8 +77,10 @@ const (
 	serviceNodePortsMap = "service-nodeports"
 
 	// service affinity
-	serviceIPAffinityCheckMap       = "service-ip-affinity-check"
-	serviceNodePortAffinityCheckMap = "service-nodeport-affinity-check"
+	serviceIPAffinityCheckMap        = "service-ip-affinity-check"
+	serviceIPAffinityUpdateMap       = "service-ip-affinity-update"
+	serviceNodePortAffinityCheckMap  = "service-nodeport-affinity-check"
+	serviceNodePortAffinityUpdateMap = "service-nodeport-affinity-update"
 
 	// set of IPs that accept NodePort traffic
 	nodePortIPsSet = "nodeport-ips"
@@ -100,7 +102,7 @@ const (
 	firewallIPsMap     = "firewall-ips"
 	firewallCheckChain = "firewall-check"
 
-	// service post-processing
+	// service post-processing (masquerading / affinity updating)
 	servicesPostChain     = "services-post"
 	hairpinConnectionsSet = "hairpin-connections"
 
@@ -202,15 +204,17 @@ type Proxier struct {
 	logger         klog.Logger
 	logRateLimiter *rate.Limiter
 
-	clusterIPs                   *nftElementStorage
-	serviceIPs                   *nftElementStorage
-	serviceIPAffinityCheck       *nftElementStorage
-	firewallIPs                  *nftElementStorage
-	noEndpointServices           *nftElementStorage
-	noEndpointNodePorts          *nftElementStorage
-	serviceNodePorts             *nftElementStorage
-	serviceNodePortAffinityCheck *nftElementStorage
-	hairpinConnections           *nftElementStorage
+	clusterIPs                    *nftElementStorage
+	serviceIPs                    *nftElementStorage
+	serviceIPAffinityCheck        *nftElementStorage
+	serviceIPAffinityUpdate       *nftElementStorage
+	firewallIPs                   *nftElementStorage
+	noEndpointServices            *nftElementStorage
+	noEndpointNodePorts           *nftElementStorage
+	serviceNodePorts              *nftElementStorage
+	serviceNodePortAffinityCheck  *nftElementStorage
+	serviceNodePortAffinityUpdate *nftElementStorage
+	hairpinConnections            *nftElementStorage
 
 	// localhostNodePortRejects holds the (proto . port) keys of localhost NodePorts
 	// that kube-proxy rejects rather than serving.
@@ -282,16 +286,18 @@ func NewProxier(ctx context.Context,
 		logger:              logger,
 		logRateLimiter:      rate.NewLimiter(rate.Every(24*time.Hour), 1),
 
-		clusterIPs:                   newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:                   newNFTElementStorage("map", serviceIPsMap),
-		serviceIPAffinityCheck:       newNFTElementStorage("map", serviceIPAffinityCheckMap),
-		firewallIPs:                  newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:           newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts:          newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:             newNFTElementStorage("map", serviceNodePortsMap),
-		serviceNodePortAffinityCheck: newNFTElementStorage("map", serviceNodePortAffinityCheckMap),
-		hairpinConnections:           newNFTElementStorage("set", hairpinConnectionsSet),
-		localhostNodePortRejects:     newNFTElementStorage("map", localhostNodePortRejectMap),
+		clusterIPs:                    newNFTElementStorage("set", clusterIPsSet),
+		serviceIPs:                    newNFTElementStorage("map", serviceIPsMap),
+		serviceIPAffinityCheck:        newNFTElementStorage("map", serviceIPAffinityCheckMap),
+		serviceIPAffinityUpdate:       newNFTElementStorage("map", serviceIPAffinityUpdateMap),
+		firewallIPs:                   newNFTElementStorage("map", firewallIPsMap),
+		noEndpointServices:            newNFTElementStorage("map", noEndpointServicesMap),
+		noEndpointNodePorts:           newNFTElementStorage("map", noEndpointNodePortsMap),
+		serviceNodePorts:              newNFTElementStorage("map", serviceNodePortsMap),
+		serviceNodePortAffinityCheck:  newNFTElementStorage("map", serviceNodePortAffinityCheckMap),
+		serviceNodePortAffinityUpdate: newNFTElementStorage("map", serviceNodePortAffinityUpdateMap),
+		hairpinConnections:            newNFTElementStorage("set", hairpinConnectionsSet),
+		localhostNodePortRejects:      newNFTElementStorage("map", localhostNodePortRejectMap),
 	}
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {
@@ -324,12 +330,13 @@ func (proxier *Proxier) rejectsLocalhostNodePort(protocol v1.Protocol) bool {
 type servicePortInfo struct {
 	*proxy.BaseServicePortInfo
 	// The following fields are computed and stored for performance reasons.
-	nameString             string
-	clusterPolicyChainName string
-	localPolicyChainName   string
-	externalChainName      string
-	firewallChainName      string
-	affinityCheckChainName string
+	nameString              string
+	clusterPolicyChainName  string
+	localPolicyChainName    string
+	externalChainName       string
+	firewallChainName       string
+	affinityCheckChainName  string
+	affinityUpdateChainName string
 }
 
 // returns a new proxy.ServicePort which abstracts a serviceInfo
@@ -347,6 +354,7 @@ func newServiceInfo(port *v1.ServicePort, service *v1.Service, bsvcPortInfo *pro
 	svcPort.externalChainName = servicePortExternalChainNamePrefix + chainNameBase
 	svcPort.firewallChainName = servicePortFirewallChainNamePrefix + chainNameBase
 	svcPort.affinityCheckChainName = servicePortAffinityCheckChainNamePrefix + chainNameBase
+	svcPort.affinityUpdateChainName = servicePortAffinityUpdateChainNamePrefix + chainNameBase
 
 	return svcPort
 }
@@ -355,7 +363,6 @@ func newServiceInfo(port *v1.ServicePort, service *v1.Service, bsvcPortInfo *pro
 type endpointInfo struct {
 	*proxy.BaseEndpointInfo
 
-	chainName       string
 	affinitySetName string
 }
 
@@ -364,7 +371,6 @@ func newEndpointInfo(baseInfo *proxy.BaseEndpointInfo, svcPortName *proxy.Servic
 	chainNameBase := servicePortEndpointChainNameBase(svcPortName, strings.ToLower(string(svcPortName.Protocol)), baseInfo.String())
 	return &endpointInfo{
 		BaseEndpointInfo: baseInfo,
-		chainName:        servicePortEndpointChainNamePrefix + chainNameBase,
 		affinitySetName:  servicePortEndpointAffinityNamePrefix + chainNameBase,
 	}
 }
@@ -527,24 +533,6 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Comment: ptr.To("service hairpin connections"),
 	})
 
-	// Add the masqerading rules to the service post-processing chain
-	tx.Add(&knftables.Rule{
-		Chain: servicesPostChain,
-		Rule: knftables.Concat(
-			"mark", "and", proxier.masqueradeMark, "!=", "0",
-			"mark", "set", "mark", "xor", proxier.masqueradeMark,
-			"masquerade fully-random",
-		),
-	})
-	tx.Add(&knftables.Rule{
-		Chain: servicesPostChain,
-		Rule: knftables.Concat(
-			"ct status dnat",
-			ipX, "saddr", ".", ipX, "daddr", ".", "meta l4proto", ".", "th dport", "@", hairpinConnectionsSet,
-			"masquerade fully-random",
-		),
-	})
-
 	// add cluster-ips set.
 	tx.Add(&knftables.Set{
 		Name:    clusterIPsSet,
@@ -699,6 +687,11 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP affinity checks"),
 	})
 	tx.Add(&knftables.Map{
+		Name:    serviceIPAffinityUpdateMap,
+		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
+		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP affinity updates"),
+	})
+	tx.Add(&knftables.Map{
 		Name:    serviceNodePortsMap,
 		Type:    "inet_proto . inet_service : verdict",
 		Comment: ptr.To("NodePort traffic"),
@@ -707,6 +700,11 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Name:    serviceNodePortAffinityCheckMap,
 		Type:    "inet_proto . inet_service : verdict",
 		Comment: ptr.To("NodePort affinity checks"),
+	})
+	tx.Add(&knftables.Map{
+		Name:    serviceNodePortAffinityUpdateMap,
+		Type:    "inet_proto . inet_service : verdict",
+		Comment: ptr.To("NodePort affinity updates"),
 	})
 
 	if proxier.masqueradeAll {
@@ -766,15 +764,53 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		),
 	})
 
+	// Set up the service post-processing chain
+	tx.Add(&knftables.Rule{
+		Chain: servicesPostChain,
+		Rule: knftables.Concat(
+			"ct status dnat",
+			"ct original", ipX, "daddr", ".", "ct original protocol", ".", "ct original proto-dst",
+			"vmap", "@", serviceIPAffinityUpdateMap,
+		),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: servicesPostChain,
+		Rule: knftables.Concat(
+			"ct status dnat",
+			nodePortMatchExpression,
+			"ct original protocol . ct original proto-dst",
+			"vmap", "@", serviceNodePortAffinityUpdateMap,
+		),
+	})
+
+	tx.Add(&knftables.Rule{
+		Chain: servicesPostChain,
+		Rule: knftables.Concat(
+			"mark", "and", proxier.masqueradeMark, "!=", "0",
+			"mark", "set", "mark", "xor", proxier.masqueradeMark,
+			"masquerade fully-random",
+		),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: servicesPostChain,
+		Rule: knftables.Concat(
+			"ct status dnat",
+			ipX, "saddr", ".", ipX, "daddr", ".", "meta l4proto", ".", "th dport", "@", hairpinConnectionsSet,
+			"masquerade fully-random",
+		),
+	})
+
 	// read or flush containers
 	proxier.clusterIPs.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.serviceIPs.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.serviceIPAffinityCheck.readOrReset(tx, proxier.nftables, proxier.logger)
+	proxier.serviceIPAffinityUpdate.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.firewallIPs.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.noEndpointServices.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.noEndpointNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.serviceNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.serviceNodePortAffinityCheck.readOrReset(tx, proxier.nftables, proxier.logger)
+	proxier.serviceNodePortAffinityUpdate.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.hairpinConnections.readOrReset(tx, proxier.nftables, proxier.logger)
 	proxier.localhostNodePortRejects.readOrReset(tx, proxier.nftables, proxier.logger)
 }
@@ -921,13 +957,13 @@ const (
 )
 
 const (
-	servicePortPolicyClusterChainNamePrefix = "service-"
-	servicePortPolicyLocalChainNamePrefix   = "local-"
-	servicePortExternalChainNamePrefix      = "external-"
-	servicePortFirewallChainNamePrefix      = "firewall-"
-	servicePortAffinityCheckChainNamePrefix = "affinity-check-"
+	servicePortPolicyClusterChainNamePrefix  = "service-"
+	servicePortPolicyLocalChainNamePrefix    = "local-"
+	servicePortExternalChainNamePrefix       = "external-"
+	servicePortFirewallChainNamePrefix       = "firewall-"
+	servicePortAffinityCheckChainNamePrefix  = "affinity-check-"
+	servicePortAffinityUpdateChainNamePrefix = "affinity-update-"
 
-	servicePortEndpointChainNamePrefix    = "endpoint-"
 	servicePortEndpointAffinityNamePrefix = "affinity-"
 )
 
@@ -1309,10 +1345,10 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			!serviceUpdateResult.UpdatedServices.Has(svcName.NamespacedName) &&
 			!endpointUpdateResult.UpdatedServices.Has(svcName.NamespacedName)
 
-		// We only use separate endpoint chains when adding affinity rules
 		serviceUsesAffinity := svcInfo.SessionAffinityType() == v1.ServiceAffinityClientIP
 		if serviceUsesAffinity {
 			ensureChain(svcInfo.affinityCheckChainName, tx, activeChains, skipServiceUpdate)
+			ensureChain(svcInfo.affinityUpdateChainName, tx, activeChains, skipServiceUpdate)
 		}
 
 		// Note the endpoints that will be used
@@ -1322,10 +1358,8 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				continue
 			}
 
-			// If using affinity, note the endpoint chain and affinity set
-			// names, and ensure that the chain exists.
+			// If using affinity, note the affinity set.
 			if serviceUsesAffinity {
-				ensureChain(epInfo.chainName, tx, activeChains, skipServiceUpdate)
 				activeAffinitySets.Insert(epInfo.affinitySetName)
 			}
 
@@ -1444,6 +1478,17 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
 					},
 				})
+				proxier.serviceIPAffinityUpdate.ensureElem(tx, &knftables.Element{
+					Map: serviceIPAffinityUpdateMap,
+					Key: []string{
+						svcInfo.ClusterIP().String(),
+						protocol,
+						strconv.Itoa(svcInfo.Port()),
+					},
+					Value: []string{
+						fmt.Sprintf("jump %s", svcInfo.affinityUpdateChainName),
+					},
+				})
 			}
 			proxier.serviceIPs.ensureElem(tx, &knftables.Element{
 				Map: serviceIPsMap,
@@ -1485,6 +1530,17 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						},
 						Value: []string{
 							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+					proxier.serviceIPAffinityUpdate.ensureElem(tx, &knftables.Element{
+						Map: serviceIPAffinityUpdateMap,
+						Key: []string{
+							externalIP.String(),
+							protocol,
+							strconv.Itoa(svcInfo.Port()),
+						},
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityUpdateChainName),
 						},
 					})
 				}
@@ -1540,6 +1596,17 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						},
 						Value: []string{
 							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+					proxier.serviceIPAffinityUpdate.ensureElem(tx, &knftables.Element{
+						Map: serviceIPAffinityUpdateMap,
+						Key: []string{
+							lbip.String(),
+							protocol,
+							strconv.Itoa(svcInfo.Port()),
+						},
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityUpdateChainName),
 						},
 					})
 				}
@@ -1633,6 +1700,16 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						},
 						Value: []string{
 							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+					proxier.serviceNodePortAffinityUpdate.ensureElem(tx, &knftables.Element{
+						Map: serviceNodePortAffinityUpdateMap,
+						Key: []string{
+							protocol,
+							strconv.Itoa(svcInfo.NodePort()),
+						},
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityUpdateChainName),
 						},
 					})
 				}
@@ -1776,7 +1853,6 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		}
 
 		if serviceUsesAffinity {
-			// Generate the per-endpoint affinity sets
 			for _, ep := range allLocallyReachableEndpoints {
 				epInfo, ok := ep.(*endpointInfo)
 				if !ok {
@@ -1808,52 +1884,41 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 					},
 					Timeout: ptr.To(time.Duration(svcInfo.StickyMaxAgeSeconds()) * time.Second),
 				})
-			}
-		}
 
-		// Write the endpoint rules and/or chains
-		if !serviceUsesAffinity {
-			if usesClusterPolicyChain {
-				proxier.writeServiceToEndpointDNATs(tx, svcInfo, clusterPolicyChain, clusterEndpoints)
-			}
-			if usesLocalPolicyChain {
-				proxier.writeServiceToEndpointDNATs(tx, svcInfo, localPolicyChain, localEndpoints)
-			}
-		} else {
-			if usesClusterPolicyChain {
-				proxier.writeServiceToEndpointJumps(tx, svcInfo, clusterPolicyChain, clusterEndpoints)
-			}
-			if usesLocalPolicyChain {
-				proxier.writeServiceToEndpointJumps(tx, svcInfo, localPolicyChain, localEndpoints)
-			}
+				// Write the rules for each endpoint to the servicePort's
+				// affinity check and update chains. Note that even if the
+				// service has both cluster and local rules, it doesn't
+				// need separate cluster/local affinity chains, because
+				// affinity only reuses/records previously-selected
+				// endpoints, so it doesn't need to know which endpoints
+				// are available for a given client.
 
-			// And generate the per-endpoint chains and affinity sets
-			for _, ep := range allLocallyReachableEndpoints {
-				epInfo, ok := ep.(*endpointInfo)
-				if !ok {
-					continue
-				}
-
-				endpointChain := epInfo.chainName
-
-				// Handle session affinity
 				tx.Add(&knftables.Rule{
-					Chain: endpointChain,
+					Chain: svcInfo.affinityCheckChainName,
 					Rule: knftables.Concat(
+						ipX, "saddr", "@", epInfo.affinitySetName,
+						"meta l4proto", protocol,
+						"dnat to", net.JoinHostPort(epInfo.IP(), strconv.Itoa(epInfo.Port())),
+					),
+				})
+				tx.Add(&knftables.Rule{
+					Chain: svcInfo.affinityUpdateChainName,
+					Rule: knftables.Concat(
+						ipX, "daddr", epInfo.IP(),
+						protocol, "dport", epInfo.Port(),
 						"update", "@", epInfo.affinitySetName,
 						"{", ipX, "saddr", "}",
 					),
 				})
-
-				// DNAT to final destination.
-				tx.Add(&knftables.Rule{
-					Chain: endpointChain,
-					Rule: knftables.Concat(
-						"meta l4proto", protocol,
-						"dnat to", epInfo.String(),
-					),
-				})
 			}
+		}
+
+		// Write the endpoint rules
+		if usesClusterPolicyChain {
+			proxier.writeServiceToEndpointDNATs(tx, svcInfo, clusterPolicyChain, clusterEndpoints)
+		}
+		if usesLocalPolicyChain {
+			proxier.writeServiceToEndpointDNATs(tx, svcInfo, localPolicyChain, localEndpoints)
 		}
 	}
 
@@ -1888,11 +1953,13 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	proxier.clusterIPs.cleanupLeftoverKeys(tx)
 	proxier.serviceIPs.cleanupLeftoverKeys(tx)
 	proxier.serviceIPAffinityCheck.cleanupLeftoverKeys(tx)
+	proxier.serviceIPAffinityUpdate.cleanupLeftoverKeys(tx)
 	proxier.firewallIPs.cleanupLeftoverKeys(tx)
 	proxier.noEndpointServices.cleanupLeftoverKeys(tx)
 	proxier.noEndpointNodePorts.cleanupLeftoverKeys(tx)
 	proxier.serviceNodePorts.cleanupLeftoverKeys(tx)
 	proxier.serviceNodePortAffinityCheck.cleanupLeftoverKeys(tx)
+	proxier.serviceNodePortAffinityUpdate.cleanupLeftoverKeys(tx)
 	proxier.hairpinConnections.cleanupLeftoverKeys(tx)
 	proxier.localhostNodePortRejects.cleanupLeftoverKeys(tx)
 
@@ -2003,45 +2070,6 @@ func (proxier *Proxier) writeServiceToEndpointDNATs(tx *knftables.Transaction, s
 			"meta l4proto", strings.ToLower(string(svcInfo.Protocol())),
 			"dnat", ipX, "addr . port to",
 			"numgen random mod", len(endpoints), "map",
-			"{", elements, "}",
-		),
-	})
-}
-
-func (proxier *Proxier) writeServiceToEndpointJumps(tx *knftables.Transaction, svcInfo *servicePortInfo, svcChain string, endpoints []proxy.Endpoint) {
-	ipX := "ip"
-	if proxier.ipFamily == v1.IPv6Protocol {
-		ipX = "ip6"
-	}
-
-	var elements []string
-	// Write the affinity rules, construct the vmap elements
-	for i, ep := range endpoints {
-		epInfo, ok := ep.(*endpointInfo)
-		if !ok {
-			continue
-		}
-
-		tx.Add(&knftables.Rule{
-			Chain: svcInfo.affinityCheckChainName,
-			Rule: knftables.Concat(
-				ipX, "saddr", "@", epInfo.affinitySetName,
-				"goto", epInfo.chainName,
-			),
-		})
-
-		elements = append(elements,
-			strconv.Itoa(i), ":", "goto", epInfo.chainName,
-		)
-		if i != len(endpoints)-1 {
-			elements = append(elements, ",")
-		}
-	}
-	// Now write the vmap, for the case where no affinity rule matched
-	tx.Add(&knftables.Rule{
-		Chain: svcChain,
-		Rule: knftables.Concat(
-			"numgen random mod", len(endpoints), "vmap",
 			"{", elements, "}",
 		),
 	})
