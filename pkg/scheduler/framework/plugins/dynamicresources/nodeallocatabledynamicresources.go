@@ -17,6 +17,7 @@ limitations under the License.
 package dynamicresources
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -114,16 +115,82 @@ func allocationHasNodeAllocatableMapping(alloc *resourceapi.AllocationResult, no
 	return false
 }
 
-// nodeAllocatableSlicesByPool returns the slices that have devices with node allocatable resources, by pool name.
-func nodeAllocatableSlicesByPool(slices []*draapi.ResourceSlice) map[string][]*draapi.ResourceSlice {
-	pools := make(map[string][]*draapi.ResourceSlice)
-	for _, slice := range slices {
-		for i := range slice.Spec.Devices {
-			if len(slice.Spec.Devices[i].NodeAllocatableResources) > 0 {
-				pool := slice.Spec.Pool.Name.String()
-				pools[pool] = append(pools[pool], slice)
-				break
+func hasNodeAllocatableResources(slice *draapi.ResourceSlice) bool {
+	return slices.ContainsFunc(slice.Spec.Devices, func(d draapi.Device) bool {
+		return len(d.NodeAllocatableResources) > 0
+	})
+}
+
+// nodeAllocatableSlicesByPool returns the slices that have devices with node
+// allocatable resources, by pool name. Older generations of a pool are ignored
+// once a newer generation is complete.
+func nodeAllocatableSlicesByPool(resourceSlices []*draapi.ResourceSlice) map[string][]*draapi.ResourceSlice {
+	var hasNodeAllocatable map[poolID]bool
+	for _, slice := range resourceSlices {
+		if hasNodeAllocatableResources(slice) {
+			if hasNodeAllocatable == nil {
+				hasNodeAllocatable = make(map[poolID]bool)
 			}
+			hasNodeAllocatable[poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}] = true
+		}
+	}
+	if len(hasNodeAllocatable) == 0 {
+		return nil
+	}
+
+	type poolGen struct {
+		pool poolID
+		gen  int64
+	}
+	type sliceCount struct {
+		seen     int64
+		expected int64
+	}
+	latest := make(map[poolID]int64, len(hasNodeAllocatable))
+	counts := make(map[poolGen]sliceCount, len(hasNodeAllocatable))
+	for _, slice := range resourceSlices {
+		id := poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}
+		if !hasNodeAllocatable[id] {
+			continue
+		}
+		gen := slice.Spec.Pool.Generation
+		latest[id] = max(latest[id], gen)
+		pg := poolGen{pool: id, gen: gen}
+		c := counts[pg]
+		c.seen++
+		c.expected = max(c.expected, slice.Spec.Pool.ResourceSliceCount)
+		counts[pg] = c
+	}
+
+	minGen := make(map[poolID]int64, len(hasNodeAllocatable))
+	for pg, c := range counts {
+		if c.seen >= c.expected {
+			minGen[pg.pool] = max(minGen[pg.pool], pg.gen)
+		}
+	}
+
+	pools := make(map[string][]*draapi.ResourceSlice)
+	hasIncomplete := false
+	for _, slice := range resourceSlices {
+		id := poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}
+		if !hasNodeAllocatable[id] || slice.Spec.Pool.Generation < minGen[id] {
+			continue
+		}
+		incomplete := minGen[id] < latest[id]
+		if !incomplete && !hasNodeAllocatableResources(slice) {
+			continue
+		}
+		if incomplete {
+			hasIncomplete = true
+		}
+		pool := slice.Spec.Pool.Name.String()
+		pools[pool] = append(pools[pool], slice)
+	}
+	if hasIncomplete {
+		for _, poolSlices := range pools {
+			slices.SortStableFunc(poolSlices, func(a, b *draapi.ResourceSlice) int {
+				return cmp.Compare(b.Spec.Pool.Generation, a.Spec.Pool.Generation)
+			})
 		}
 	}
 	return pools
@@ -137,8 +204,11 @@ func nodeAllocatableDevice(nodeAllocatableSlices map[string][]*draapi.ResourceSl
 		}
 		for i := range slice.Spec.Devices {
 			device := &slice.Spec.Devices[i]
-			if device.Name.String() == result.Device && len(device.NodeAllocatableResources) > 0 {
-				return device
+			if device.Name.String() == result.Device {
+				if len(device.NodeAllocatableResources) > 0 {
+					return device
+				}
+				return nil
 			}
 		}
 	}
