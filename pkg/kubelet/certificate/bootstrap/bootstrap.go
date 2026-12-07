@@ -46,6 +46,8 @@ import (
 	"k8s.io/client-go/util/certificate"
 	"k8s.io/client-go/util/certificate/csr"
 	"k8s.io/client-go/util/keyutil"
+	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/certificate/keyalgorithm"
 )
 
 const tmpPrivateKeyFile = "kubelet-client.key.tmp"
@@ -106,7 +108,8 @@ func LoadClientConfig(logger klog.Logger, kubeconfigPath, bootstrapPath, certDir
 // The kubeconfig at bootstrapPath is used to request a client certificate from the API server.
 // On success, a kubeconfig file referencing the generated key and obtained certificate is written to kubeconfigPath.
 // The certificate and key file are stored in certDir.
-func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir string, nodeName types.NodeName) error {
+// A new private key is generated with keyAlgorithm; an existing key of a different algorithm is not reused.
+func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir string, nodeName types.NodeName, keyAlgorithm *kubeletconfig.CertificateKeyAlgorithmType) error {
 	logger := klog.FromContext(ctx)
 	// Short-circuit if the kubeconfig file exists and is valid.
 	ok, err := isClientConfigStillValid(kubeconfigPath)
@@ -137,7 +140,7 @@ func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir 
 
 	var keyData []byte
 	if cert, err := store.Current(); err == nil {
-		if cert.PrivateKey != nil {
+		if cert.PrivateKey != nil && keyMatches(keyAlgorithm, cert.PrivateKey) {
 			keyData, err = keyutil.MarshalPrivateKeyToPEM(cert.PrivateKey)
 			if err != nil {
 				keyData = nil
@@ -150,9 +153,9 @@ func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir 
 	privKeyPath := filepath.Join(certDir, tmpPrivateKeyFile)
 	if !verifyKeyData(keyData) {
 		logger.V(2).Info("No valid private key and/or certificate found, reusing existing private key or creating a new one")
-		// Note: always call LoadOrGenerateKeyFile so that private key is
-		// reused on next startup if CSR request fails.
-		keyData, _, err = keyutil.LoadOrGenerateKeyFile(privKeyPath)
+		// Always go through the cache file so that the key is reused on the
+		// next startup if the CSR fails.
+		keyData, err = loadOrGenerateKeyFile(privKeyPath, keyAlgorithm)
 		if err != nil {
 			return err
 		}
@@ -269,6 +272,39 @@ func isClientConfigStillValid(kubeconfigPath string) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// loadOrGenerateKeyFile returns the key in keyPath if it is of keyAlgorithm.
+// Otherwise it generates a key of keyAlgorithm and writes it to keyPath, so that
+// a changed keyAlgorithm takes effect even after a failed CSR left a key behind.
+func loadOrGenerateKeyFile(keyPath string, keyAlgorithm *kubeletconfig.CertificateKeyAlgorithmType) ([]byte, error) {
+	data, err := os.ReadFile(keyPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("error loading key from %s: %w", keyPath, err)
+	}
+	if err == nil {
+		if key, err := keyutil.ParsePrivateKeyPEM(data); err == nil && keyMatches(keyAlgorithm, key) {
+			return data, nil
+		}
+	}
+
+	key, err := keyalgorithm.KeyGeneratorFunc(keyAlgorithm)()
+	if err != nil {
+		return nil, fmt.Errorf("error generating key: %w", err)
+	}
+	data, err = keyutil.MarshalPrivateKeyToPEM(key)
+	if err != nil {
+		return nil, fmt.Errorf("error encoding key: %w", err)
+	}
+	if err := keyutil.WriteKey(keyPath, data); err != nil {
+		return nil, fmt.Errorf("error writing key to %s: %w", keyPath, err)
+	}
+	return data, nil
+}
+
+func keyMatches(keyAlgorithm *kubeletconfig.CertificateKeyAlgorithmType, key crypto.PrivateKey) bool {
+	signer, ok := key.(crypto.Signer)
+	return ok && keyalgorithm.Matches(keyAlgorithm, signer.Public())
 }
 
 // verifyKeyData returns true if the provided data appears to be a valid private key.
