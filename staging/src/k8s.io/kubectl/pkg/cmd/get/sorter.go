@@ -184,6 +184,16 @@ func isLess(i, j reflect.Value) (bool, error) {
 	case reflect.String:
 		return i.String() < j.String(), nil
 	case reflect.Pointer:
+		if j.Kind() != reflect.Pointer {
+			return false, fmt.Errorf("unsortable type: %v and %v", i.Kind(), j.Kind())
+		}
+		if i.IsNil() && j.IsNil() {
+			return false, nil
+		} else if i.IsNil() {
+			return true, nil
+		} else if j.IsNil() {
+			return false, nil
+		}
 		return isLess(i.Elem(), j.Elem())
 	case reflect.Struct:
 		// sort metav1.Time
@@ -436,10 +446,10 @@ func NewTableSorter(table *metav1.Table, field string) (*TableSorter, error) {
 }
 
 func validateSortableValue(field string, firstField *reflect.Value, val reflect.Value) (*reflect.Value, error) {
-	if val.Kind() == reflect.Interface && val.IsNil() {
+	if (val.Kind() == reflect.Pointer || val.Kind() == reflect.Interface) && val.IsNil() {
 		return firstField, nil
 	}
-	if _, err := isLess(val, val); err != nil {
+	if err := checkSortableType(val); err != nil {
 		return firstField, fmt.Errorf("field %s is an unsortable type: %w", field, err)
 	}
 	if firstField == nil {
@@ -449,6 +459,54 @@ func validateSortableValue(field string, firstField *reflect.Value, val reflect.
 		return firstField, fmt.Errorf("field %s is an unsortable type: %w", field, err)
 	}
 	return firstField, nil
+}
+
+func checkSortableType(val reflect.Value) error {
+	switch val.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64, reflect.String:
+		return nil
+	case reflect.Pointer:
+		if val.IsNil() {
+			return nil
+		}
+		return checkSortableType(val.Elem())
+	case reflect.Struct:
+		if val.CanInterface() {
+			switch val.Interface().(type) {
+			case metav1.Time, resource.Quantity:
+				return nil
+			}
+		}
+		for idx := 0; idx < val.NumField(); idx++ {
+			if err := checkSortableType(val.Field(idx)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Array, reflect.Slice:
+		for idx := 0; idx < val.Len(); idx++ {
+			if err := checkSortableType(val.Index(idx)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Interface:
+		if val.IsNil() {
+			return nil
+		}
+		switch itype := val.Interface().(type) {
+		case uint8, uint16, uint32, uint64,
+			int8, int16, int32, int64,
+			uint, int, float32, float64, string:
+			return nil
+		default:
+			return fmt.Errorf("unsortable type: %T", itype)
+		}
+	default:
+		return fmt.Errorf("unsortable type: %v", val.Kind())
+	}
 }
 func findJSONPathResults(parser *jsonpath.JSONPath, from runtime.Object) ([][]reflect.Value, error) {
 	if unstructuredObj, ok := from.(*unstructured.Unstructured); ok {

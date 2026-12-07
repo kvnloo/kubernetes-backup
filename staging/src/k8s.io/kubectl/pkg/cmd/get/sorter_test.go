@@ -886,4 +886,23 @@ func TestSortersRejectUnsortableFieldsWithError(t *testing.T) {
 	if _, err := SortObjects(nil, podObjs, ".metadata.labels"); err == nil {
 		t.Fatalf("expected error sorting pods by map field .metadata.labels, got nil")
 	}
+
+	// Verify typed struct with scalar first field and unsortable later field (e.g. PodStatus) returns an error.
+	podStatusObjs := []runtime.Object{
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b"}, Status: corev1.PodStatus{Phase: corev1.PodPending}},
+	}
+	if _, err := SortObjects(nil, podStatusObjs, ".status"); err == nil {
+		t.Fatalf("expected error sorting pods by .status with unsortable later fields, got nil")
+	}
+
+	// Verify typed nil pointers (e.g. .metadata.deletionTimestamp) are skipped without error.
+	now := metav1.Now()
+	deletionObjs := []runtime.Object{
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a"}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", DeletionTimestamp: &now}},
+	}
+	if _, err := SortObjects(nil, deletionObjs, ".metadata.deletionTimestamp"); err != nil {
+		t.Fatalf("expected no error sorting pods by .metadata.deletionTimestamp, got: %v", err)
+	}
 }
