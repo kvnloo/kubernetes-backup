@@ -1552,9 +1552,7 @@ func TestPrepareResourcesWithReallocatedClaim(t *testing.T) {
 		assert.Equal(t, uint32(2), draServerInfo.server.prepareResourceCalls.Load())
 		info, ok := manager.cache.get(claimName, namespace)
 		require.True(t, ok)
-		wantHash, err := hashAllocation(reallocated.Status.Allocation)
-		require.NoError(t, err)
-		assert.Equal(t, wantHash, info.AllocationHash)
+		assert.Equal(t, hashAllocation(reallocated.Status.Allocation), info.AllocationHash)
 	})
 }
 

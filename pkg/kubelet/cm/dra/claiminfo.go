@@ -19,12 +19,12 @@ package dra
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -83,23 +83,44 @@ func newClaimInfoFromClaim(claim *resourceapi.ResourceClaim) (*ClaimInfo, error)
 		},
 		prepared: false,
 	}
-	info.AllocationHash, err = hashAllocation(claim.Status.Allocation)
-	if err != nil {
-		return nil, err
-	}
+	info.AllocationHash = hashAllocation(claim.Status.Allocation)
 	return info, nil
 }
+
+// allocationHashVersion prefixes the hash so that a later change to the
+// hashed fields shows up as a version change instead of a plain mismatch.
+const allocationHashVersion = "v1:"
 
 // hashAllocation returns a stable fingerprint of a claim allocation. It is
 // stored instead of the driver's response because that gets replaced after
 // NodePrepareResources succeeds.
-func hashAllocation(allocation *resourceapi.AllocationResult) (string, error) {
-	data, err := json.Marshal(allocation)
-	if err != nil {
-		return "", fmt.Errorf("hash allocation: %w", err)
+//
+// Only an explicit set of fields is hashed, in a fixed order, so that new API
+// fields in a later kubelet version don't change the hash of an existing
+// allocation. Each value is length-prefixed to avoid ambiguity between
+// neighboring fields.
+func hashAllocation(allocation *resourceapi.AllocationResult) string {
+	h := sha256.New()
+	write := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	if allocation != nil {
+		for _, result := range allocation.Devices.Results {
+			write(result.Request)
+			write(result.Driver)
+			write(result.Pool)
+			write(result.Device)
+			if result.ShareID != nil {
+				write(string(*result.ShareID))
+			} else {
+				write("")
+			}
+		}
+		if allocation.AllocationTimestamp != nil {
+			write(allocation.AllocationTimestamp.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	return allocationHashVersion + hex.EncodeToString(h.Sum(nil))
 }
 
 // matchesAllocation reports whether the entry was created for the given

@@ -21,7 +21,9 @@ import (
 	"errors"
 	"path"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,6 +38,7 @@ import (
 	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm/dra/state"
+	"k8s.io/utils/ptr"
 )
 
 // ClaimInfo test cases
@@ -149,11 +152,7 @@ func TestNewClaimInfoFromClaim(t *testing.T) {
 			if err != nil {
 				t.Errorf("Unexpected error: %v", err)
 			}
-			wantHash, err := hashAllocation(test.claim.Status.Allocation)
-			if err != nil {
-				t.Fatalf("Unexpected error: %v", err)
-			}
-			test.expectedResult.AllocationHash = wantHash
+			test.expectedResult.AllocationHash = hashAllocation(test.claim.Status.Allocation)
 			if !reflect.DeepEqual(test.expectedResult, result) {
 				t.Errorf("Expected %+v, but got %+v", test.expectedResult, result)
 			}
@@ -1003,4 +1002,47 @@ func TestCheckpointVersionCompatibility(t *testing.T) {
 	assert.Equal(t, "claim-1", olderState[0].ClaimName)
 	assert.Equal(t, "default", olderState[0].Namespace)
 	assert.Contains(t, olderState[0].DriverState, "gpu.com")
+}
+
+func TestHashAllocation(t *testing.T) {
+	base := func() *resourceapi.AllocationResult {
+		return &resourceapi.AllocationResult{
+			Devices: resourceapi.DeviceAllocationResult{
+				Results: []resourceapi.DeviceRequestAllocationResult{
+					{Request: "req", Driver: "driver", Pool: "pool", Device: "dev-0"},
+				},
+			},
+		}
+	}
+	want := hashAllocation(base())
+	if !strings.HasPrefix(want, "v1:") {
+		t.Errorf("expected v1: prefix, got %q", want)
+	}
+
+	// Fields outside the hashed set don't matter.
+	same := base()
+	same.Devices.Results[0].BindingConditions = []string{"cond"}
+	same.Devices.Results[0].AdminAccess = ptr.To(true)
+	if got := hashAllocation(same); got != want {
+		t.Errorf("unhashed field changed the hash: %q != %q", got, want)
+	}
+
+	for name, mutate := range map[string]func(*resourceapi.AllocationResult){
+		"request": func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Request = "other" },
+		"driver":  func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Driver = "other" },
+		"pool":    func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Pool = "other" },
+		"device":  func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Device = "dev-1" },
+		"shareID": func(a *resourceapi.AllocationResult) { a.Devices.Results[0].ShareID = ptr.To(types.UID("share")) },
+		"timestamp": func(a *resourceapi.AllocationResult) {
+			a.AllocationTimestamp = &metav1.Time{Time: time.Unix(1000, 0)}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := base()
+			mutate(a)
+			if got := hashAllocation(a); got == want {
+				t.Errorf("changing %s did not change the hash", name)
+			}
+		})
+	}
 }

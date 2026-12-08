@@ -369,7 +369,7 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 				// while kubelet still has it prepared). The cached entry then
 				// describes devices that are no longer allocated.
 				if !claimInfo.matchesAllocation(infos[i].claimInfo.AllocationHash) {
-					return fmt.Errorf("ResourceClaim %s was allocated again while still prepared for the old allocation (previous pod force-deleted?!)", resourceClaim.Name)
+					return fmt.Errorf("ResourceClaim %s was allocated again while still cached for a previous allocation (previous pod force-deleted?!)", resourceClaim.Name)
 				}
 				// Reject attaching a new pod to a claim if unprepareResources
 				// has already started as cache entry will be deleted when resources
