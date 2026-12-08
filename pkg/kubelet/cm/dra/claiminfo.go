@@ -17,11 +17,14 @@ limitations under the License.
 package dra
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -89,7 +92,7 @@ func newClaimInfoFromClaim(claim *resourceapi.ResourceClaim) (*ClaimInfo, error)
 
 // allocationHashVersion prefixes the hash so that a later change to the
 // hashed fields shows up as a version change instead of a plain mismatch.
-const allocationHashVersion = "v1:"
+const allocationHashVersion = "v1"
 
 // hashAllocation returns a stable fingerprint of a claim allocation. It is
 // stored instead of the driver's response because that gets replaced after
@@ -102,9 +105,11 @@ const allocationHashVersion = "v1:"
 func hashAllocation(allocation *resourceapi.AllocationResult) string {
 	h := sha256.New()
 	write := func(s string) {
-		fmt.Fprintf(h, "%d:%s;", len(s), s)
+		// Writing to a hash never fails.
+		_, _ = fmt.Fprintf(h, "%d:%s;", len(s), s)
 	}
 	if allocation != nil {
+		write(strconv.Itoa(len(allocation.Devices.Results)))
 		for _, result := range allocation.Devices.Results {
 			write(result.Request)
 			write(result.Driver)
@@ -116,18 +121,69 @@ func hashAllocation(allocation *resourceapi.AllocationResult) string {
 				write("")
 			}
 		}
+		// Config is hashed too: a reallocation to the same device can differ
+		// only in class or claim config.
+		write(strconv.Itoa(len(allocation.Devices.Config)))
+		for _, config := range allocation.Devices.Config {
+			write(string(config.Source))
+			write(strconv.Itoa(len(config.Requests)))
+			for _, request := range config.Requests {
+				write(request)
+			}
+			if config.Opaque != nil {
+				write(config.Opaque.Driver)
+				write(compactJSON(config.Opaque.Parameters.Raw))
+			} else {
+				write("")
+				write("")
+			}
+		}
 		if allocation.AllocationTimestamp != nil {
+			write("ts")
 			write(allocation.AllocationTimestamp.UTC().Format(time.RFC3339Nano))
+		} else {
+			write("")
 		}
 	}
-	return allocationHashVersion + hex.EncodeToString(h.Sum(nil))
+	return allocationHashVersion + ":" + hex.EncodeToString(h.Sum(nil))
 }
 
-// matchesAllocation reports whether the entry was created for the given
-// allocation hash. Entries restored from checkpoints without a hash match
-// anything, to keep the old UID-only behavior for them.
-func (info *ClaimInfo) matchesAllocation(hash string) bool {
-	return info.AllocationHash == "" || info.AllocationHash == hash
+// compactJSON strips insignificant whitespace so that formatting differences
+// don't change the hash. Key order and number formatting are kept as stored.
+// Input that isn't valid JSON is used as is.
+func compactJSON(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return string(raw)
+	}
+	return buf.String()
+}
+
+// allocationHashVersionOf returns the version part of a stored hash, or ""
+// if there is none.
+func allocationHashVersionOf(hash string) string {
+	version, _, found := strings.Cut(hash, ":")
+	if !found {
+		return ""
+	}
+	return version
+}
+
+// matchesAllocation reports whether the entry may be reused for the given
+// allocation hash, and whether the stored hash should be replaced by it.
+// Reuse is refused only when both hashes have the same version and different
+// digests. An entry without a hash (old checkpoint) or with another hash
+// version can't be compared, so it is accepted and needs a rewrite. It does
+// not modify the entry: the caller assigns the hash under the cache lock once
+// it has decided to reuse the entry, and checkpoints it.
+func (info *ClaimInfo) matchesAllocation(hash string) (match, rewrite bool) {
+	if allocationHashVersionOf(info.AllocationHash) != allocationHashVersionOf(hash) {
+		return true, true
+	}
+	return info.AllocationHash == hash, false
 }
 
 func computeDriverStates(claim *resourceapi.ResourceClaim) (map[string]state.DriverState, error) {

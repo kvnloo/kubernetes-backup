@@ -41,6 +41,7 @@ import (
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -1556,6 +1557,70 @@ func TestPrepareResourcesWithReallocatedClaim(t *testing.T) {
 	})
 }
 
+// TestPrepareResourcesWithReallocatedClaimAfterRestart checks that the
+// allocation hash survives a checkpoint round trip, so a reallocated claim is
+// still rejected after kubelet restarts, and that a config-only change counts
+// as a reallocation.
+func TestPrepareResourcesWithReallocatedClaimAfterRestart(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+	fakeKubeClient := fake.NewClientset()
+	stateDir := t.TempDir()
+
+	firstPod := genTestPodWithClaims(claimName)
+	secondPod := genTestPodWithClaims(claimName)
+	claim := genTestClaim(claimName, driverName, deviceName, string(firstPod.UID))
+	claim.Status.ReservedFor = append(claim.Status.ReservedFor,
+		resourceapi.ResourceClaimConsumerReference{UID: secondPod.UID})
+	_, err := fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, genPrepareResourcesResponse(claim.UID), nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	startManager := func() *Manager {
+		t.Helper()
+		m, err := NewManager(logger, fakeKubeClient, stateDir)
+		require.NoError(t, err)
+		m.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+		require.NoError(t, m.GetWatcherHandler().RegisterPlugin(
+			tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+		return m
+	}
+
+	first := startManager()
+	require.NoError(t, first.PrepareResources(tCtx, firstPod))
+	wantHash := hashAllocation(claim.Status.Allocation)
+	info, ok := first.cache.get(claimName, namespace)
+	require.True(t, ok)
+	require.Equal(t, wantHash, info.AllocationHash)
+	first.Stop()
+
+	// Same UID, same device, only the class config differs.
+	reallocated := claim.DeepCopy()
+	reallocated.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{{
+		Source: resourceapi.AllocationConfigSourceClass,
+		DeviceConfiguration: resourceapi.DeviceConfiguration{
+			Opaque: &resourceapi.OpaqueDeviceConfiguration{
+				Driver:     driverName,
+				Parameters: runtime.RawExtension{Raw: []byte(`{"mode":"new"}`)},
+			},
+		},
+	}}
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Update(tCtx, reallocated, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	restarted := startManager()
+	defer restarted.Stop()
+	restored, ok := restarted.cache.get(claimName, namespace)
+	require.True(t, ok, "claim info should be restored from checkpoint")
+	require.Equal(t, wantHash, restored.AllocationHash, "hash must survive the checkpoint")
+
+	err = restarted.PrepareResources(tCtx, secondPod)
+	require.ErrorContains(t, err, "allocated again")
+	assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+}
+
 // TestPrepareResourcesWithCheckpointWithoutAllocationHash checks that an entry
 // restored from a checkpoint written before AllocationHash existed is still
 // matched by UID only, as before.
@@ -1592,6 +1657,15 @@ func TestPrepareResourcesWithCheckpointWithoutAllocationHash(t *testing.T) {
 	require.True(t, ok)
 	require.Empty(t, restored.AllocationHash)
 	require.NoError(t, manager.PrepareResources(tCtx, pod))
+	wantHash := hashAllocation(claim.Status.Allocation)
+	assert.Equal(t, wantHash, restored.AllocationHash, "hash should be filled in")
+
+	// The new hash must be on disk, not just in memory.
+	reloaded, err := newClaimInfoCache(stateDir, draManagerStateFileName)
+	require.NoError(t, err)
+	onDisk, ok := reloaded.get(claimName, namespace)
+	require.True(t, ok)
+	assert.Equal(t, wantHash, onDisk.AllocationHash)
 }
 
 // TestPrepareResourcesWithUnpreparingClaim is a regression test for the race
