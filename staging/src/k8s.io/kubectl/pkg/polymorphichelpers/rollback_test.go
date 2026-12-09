@@ -17,9 +17,11 @@ limitations under the License.
 package polymorphichelpers
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -28,6 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	testcore "k8s.io/client-go/testing"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/utils/ptr"
 )
 
 var rollbackTests = map[schema.GroupKind]reflect.Type{
@@ -182,6 +187,188 @@ func TestStatefulSetApplyRevision(t *testing.T) {
 			// applyRevision adds TypeMeta field to new the statefulset, so use spec to compare only.
 			if !apiequality.Semantic.DeepEqual(tt.source.Spec, tt.expected.Spec) {
 				t.Errorf("expected out [%v]  but get [%v]", tt.expected.Spec, tt.source.Spec)
+			}
+		})
+	}
+}
+
+func podTemplate(image string) corev1.PodTemplateSpec {
+	return corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: image}}},
+	}
+}
+
+// templatePatch returns revision data as the DaemonSet and StatefulSet
+// controllers write it: a patch that replaces spec.template.
+func templatePatch(t *testing.T, image string) map[string]interface{} {
+	t.Helper()
+	b, err := json.Marshal(podTemplate(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var template map[string]interface{}
+	if err := json.Unmarshal(b, &template); err != nil {
+		t.Fatal(err)
+	}
+	template["$patch"] = "replace"
+	return map[string]interface{}{"spec": map[string]interface{}{"template": template}}
+}
+
+// withForeignFields adds fields to revision data that the controllers never
+// record in a revision.
+func withForeignFields(data map[string]interface{}) map[string]interface{} {
+	data["metadata"] = map[string]interface{}{
+		"annotations": map[string]interface{}{"injected": "true"},
+		"labels":      map[string]interface{}{"injected": "true"},
+	}
+	spec := data["spec"].(map[string]interface{})
+	spec["replicas"] = 10
+	spec["minReadySeconds"] = 30
+	spec["persistentVolumeClaimRetentionPolicy"] = map[string]interface{}{"whenDeleted": "Delete"}
+	return data
+}
+
+func rawData(t *testing.T, data interface{}) []byte {
+	t.Helper()
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestRollbackRevisionData(t *testing.T) {
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "sts-uid"},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To[int32](3),
+			Selector: selector,
+			Template: podTemplate("v2"),
+		},
+	}
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "ds-uid"},
+		Spec: appsv1.DaemonSetSpec{
+			Selector: selector,
+			Template: podTemplate("v2"),
+		},
+	}
+	liveSTSPatch, err := getStatefulSetPatch(sts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveDSPatch, err := getDaemonSetPatch(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noTemplate := rawData(t, map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]interface{}{"injected": "true"}}})
+
+	tests := []struct {
+		name string
+		obj  metav1.Object
+		// data is the revision data of revision 1, the rollback target.
+		data    []byte
+		want    string
+		wantErr bool
+		// wantPatch is the patch sent to the API server, if any.
+		wantPatch string
+	}{
+		{
+			name:      "StatefulSet: only the pod template is restored",
+			obj:       sts,
+			data:      rawData(t, withForeignFields(templatePatch(t, "v1"))),
+			want:      rollbackSuccess,
+			wantPatch: string(rawData(t, templatePatch(t, "v1"))),
+		},
+		{
+			name:      "DaemonSet: only the pod template is restored",
+			obj:       ds,
+			data:      rawData(t, withForeignFields(templatePatch(t, "v1"))),
+			want:      rollbackSuccess,
+			wantPatch: string(rawData(t, templatePatch(t, "v1"))),
+		},
+		{
+			name:      "integers in the pod template are not rounded",
+			obj:       sts,
+			data:      []byte(`{"spec":{"template":{"$patch":"replace","spec":{"activeDeadlineSeconds":9007199254740993}}}}`),
+			want:      rollbackSuccess,
+			wantPatch: `{"spec":{"template":{"$patch":"replace","spec":{"activeDeadlineSeconds":9007199254740993}}}}`,
+		},
+		{
+			name: "StatefulSet: revision equal to the live template is skipped",
+			obj:  sts,
+			data: liveSTSPatch,
+			want: rollbackSkipped + " (current template already matches revision 1)",
+		},
+		{
+			name: "DaemonSet: revision equal to the live template is skipped",
+			obj:  ds,
+			data: liveDSPatch,
+			want: rollbackSkipped + " (current template already matches revision 1)",
+		},
+		{
+			name:    "StatefulSet: revision without a pod template is rejected",
+			obj:     sts,
+			data:    noTemplate,
+			wantErr: true,
+		},
+		{
+			name:    "DaemonSet: revision without a pod template is rejected",
+			obj:     ds,
+			data:    noTemplate,
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := tc.obj.(runtime.Object)
+			kind := "StatefulSet"
+			if _, ok := obj.(*appsv1.DaemonSet); ok {
+				kind = "DaemonSet"
+			}
+			revision := func(name string, number int64, data []byte) *appsv1.ControllerRevision {
+				return &appsv1.ControllerRevision{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            name,
+						Namespace:       tc.obj.GetNamespace(),
+						Labels:          map[string]string{"app": "web"},
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(tc.obj, appsv1.SchemeGroupVersion.WithKind(kind))},
+					},
+					Data:     runtime.RawExtension{Raw: data},
+					Revision: number,
+				}
+			}
+			client := fake.NewClientset(obj,
+				revision("web-1", 1, tc.data),
+				revision("web-2", 2, rawData(t, templatePatch(t, "v2"))),
+			)
+			rollbacker, err := RollbackerFor(schema.GroupKind{Group: "apps", Kind: kind}, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := rollbacker.Rollback(obj, nil, 1, cmdutil.DryRunNone)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Rollback() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("Rollback() = %q, want %q", got, tc.want)
+			}
+
+			var patches []string
+			for _, action := range client.Actions() {
+				if patch, ok := action.(testcore.PatchAction); ok {
+					patches = append(patches, string(patch.GetPatch()))
+				}
+			}
+			var wantPatches []string
+			if tc.wantPatch != "" {
+				wantPatches = append(wantPatches, tc.wantPatch)
+			}
+			if diff := cmp.Diff(wantPatches, patches); diff != "" {
+				t.Errorf("unexpected patches (-want +got):\n%s", diff)
 			}
 		})
 	}

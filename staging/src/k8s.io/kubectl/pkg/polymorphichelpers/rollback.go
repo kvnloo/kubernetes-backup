@@ -299,8 +299,13 @@ func (r *DaemonSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations ma
 		return printPodTemplate(&appliedDS.Spec.Template)
 	}
 
+	patch, err := templatePatchFromRevision(toHistory)
+	if err != nil {
+		return "", err
+	}
+
 	// Skip if the revision already matches current DaemonSet
-	done, err := daemonSetMatch(ds, toHistory)
+	done, err := daemonSetMatch(ds, patch)
 	if err != nil {
 		return "", err
 	}
@@ -313,20 +318,20 @@ func (r *DaemonSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations ma
 		patchOptions.DryRun = []string{metav1.DryRunAll}
 	}
 	// Restore revision
-	if _, err = r.c.AppsV1().DaemonSets(accessor.GetNamespace()).Patch(context.TODO(), accessor.GetName(), types.StrategicMergePatchType, toHistory.Data.Raw, patchOptions); err != nil {
+	if _, err = r.c.AppsV1().DaemonSets(accessor.GetNamespace()).Patch(context.TODO(), accessor.GetName(), types.StrategicMergePatchType, patch, patchOptions); err != nil {
 		return "", fmt.Errorf("failed restoring revision %d: %v", toRevision, err)
 	}
 
 	return rollbackSuccess, nil
 }
 
-// daemonMatch check if the given DaemonSet's template matches the template stored in the given history.
-func daemonSetMatch(ds *appsv1.DaemonSet, history *appsv1.ControllerRevision) (bool, error) {
+// daemonSetMatch checks if the given DaemonSet's template matches the given revision patch.
+func daemonSetMatch(ds *appsv1.DaemonSet, revisionPatch []byte) (bool, error) {
 	patch, err := getDaemonSetPatch(ds)
 	if err != nil {
 		return false, err
 	}
-	return bytes.Equal(patch, history.Data.Raw), nil
+	return bytes.Equal(patch, revisionPatch), nil
 }
 
 // getPatch returns a strategic merge patch that can be applied to restore a Daemonset to a
@@ -390,8 +395,13 @@ func (r *StatefulSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations 
 		return printPodTemplate(&appliedSS.Spec.Template)
 	}
 
+	patch, err := templatePatchFromRevision(toHistory)
+	if err != nil {
+		return "", err
+	}
+
 	// Skip if the revision already matches current StatefulSet
-	done, err := statefulsetMatch(sts, toHistory)
+	done, err := statefulsetMatch(sts, patch)
 	if err != nil {
 		return "", err
 	}
@@ -404,7 +414,7 @@ func (r *StatefulSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations 
 		patchOptions.DryRun = []string{metav1.DryRunAll}
 	}
 	// Restore revision
-	if _, err = r.c.AppsV1().StatefulSets(sts.Namespace).Patch(context.TODO(), sts.Name, types.StrategicMergePatchType, toHistory.Data.Raw, patchOptions); err != nil {
+	if _, err = r.c.AppsV1().StatefulSets(sts.Namespace).Patch(context.TODO(), sts.Name, types.StrategicMergePatchType, patch, patchOptions); err != nil {
 		return "", fmt.Errorf("failed restoring revision %d: %v", toRevision, err)
 	}
 
@@ -428,13 +438,13 @@ func applyRevision(set *appsv1.StatefulSet, revision *appsv1.ControllerRevision)
 	return result, nil
 }
 
-// statefulsetMatch check if the given StatefulSet's template matches the template stored in the given history.
-func statefulsetMatch(ss *appsv1.StatefulSet, history *appsv1.ControllerRevision) (bool, error) {
+// statefulsetMatch checks if the given StatefulSet's template matches the given revision patch.
+func statefulsetMatch(ss *appsv1.StatefulSet, revisionPatch []byte) (bool, error) {
 	patch, err := getStatefulSetPatch(ss)
 	if err != nil {
 		return false, err
 	}
-	return bytes.Equal(patch, history.Data.Raw), nil
+	return bytes.Equal(patch, revisionPatch), nil
 }
 
 // getStatefulSetPatch returns a strategic merge patch that can be applied to restore a StatefulSet to a
@@ -459,6 +469,24 @@ func getStatefulSetPatch(set *appsv1.StatefulSet) ([]byte, error) {
 	objCopy["spec"] = specCopy
 	patch, err := json.Marshal(objCopy)
 	return patch, err
+}
+
+// templatePatchFromRevision returns a strategic merge patch that restores only
+// spec.template from revision. The DaemonSet and StatefulSet controllers record
+// nothing else in a revision, so any other field in its data was not written by
+// them and must not be applied to the live object.
+func templatePatchFromRevision(revision *appsv1.ControllerRevision) ([]byte, error) {
+	var data map[string]interface{}
+	if err := json.Unmarshal(revision.Data.Raw, &data); err != nil {
+		return nil, fmt.Errorf("failed to decode revision %d: %w", revision.Revision, err)
+	}
+	spec, _ := data["spec"].(map[string]interface{})
+	template, ok := spec["template"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("revision %d has no pod template to roll back to", revision.Revision)
+	}
+	template["$patch"] = "replace"
+	return json.Marshal(map[string]interface{}{"spec": map[string]interface{}{"template": template}})
 }
 
 // findHistory returns a controllerrevision of a specific revision from the given controllerrevisions.
