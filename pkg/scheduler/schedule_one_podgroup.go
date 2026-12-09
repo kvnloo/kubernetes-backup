@@ -365,6 +365,18 @@ func (sched *Scheduler) podGroupCycle(ctx context.Context, schedFwk framework.Fr
 
 // completePodGroupAlgorithmResult ensures that the PodGroupScheduledResult contains the same number of podResults as there are queued pods in the pod group.
 func completePodGroupAlgorithmResult(ctx context.Context, queuedPodInfos []*framework.QueuedPodInfo, podGroupState *framework.CycleState, podGroupResult *PodGroupScheduledResult) *PodGroupScheduledResult {
+	failedAncestor := podGroupResult.failedAncestor
+	if !podGroupResult.status.IsSuccess() {
+		if failedAncestor == nil {
+			failedAncestor = new(podGroupResult.podGroupInfo.GetKey())
+		}
+		for i := range podGroupResult.podResults {
+			if podGroupResult.podResults[i].status.IsSuccess() ||
+				(podGroupResult.status.IsError() && !podGroupResult.podResults[i].status.IsError()) {
+				podGroupResult.podResults[i].failedAncestor = failedAncestor
+			}
+		}
+	}
 	numInResult := len(podGroupResult.podResults)
 	numInQueue := len(queuedPodInfos)
 	if numInResult == numInQueue {
@@ -381,9 +393,10 @@ func completePodGroupAlgorithmResult(ctx context.Context, queuedPodInfos []*fram
 		placementCycleState := framework.NewCycleState()
 		placementCycleState.SetPodGroupCycleState(podGroupState)
 		newResults[i] = PodScheduledResult{
-			podInfo: pInfo,
-			podCtx:  initPodSchedulingContext(ctx, pInfo.Pod, placementCycleState),
-			status:  skippedPodStatus.Clone(),
+			podInfo:        pInfo,
+			podCtx:         initPodSchedulingContext(ctx, pInfo.Pod, placementCycleState),
+			status:         skippedPodStatus.Clone(),
+			failedAncestor: failedAncestor,
 		}
 	}
 	podGroupResult.podResults = newResults
@@ -425,9 +438,11 @@ func completeCompositePodGroupAlgorithmResultMap(
 	if failedAncestor != nil {
 		if !evaluated || result.status.IsSuccess() {
 			// The group can't be bound while its ancestor failed.
+			result.failedAncestor = new(failedAncestor.podGroupInfo.GetKey())
 			result.status = buildAncestorFailureStatus(failedAncestor)
 		} else if failedAncestor.status.IsError() && !result.status.IsError() {
 			// An error takes precedence over the group's own non-error failure.
+			result.failedAncestor = new(failedAncestor.podGroupInfo.GetKey())
 			result.status = buildAncestorFailureStatus(failedAncestor)
 		} else {
 			// The group's own failure is the more specific reason, so its subtree inherits it.
