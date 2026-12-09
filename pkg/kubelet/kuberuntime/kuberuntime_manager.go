@@ -2704,7 +2704,7 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		}
 
 		if imageVolumePullResults == nil {
-			imageVolumePullResults, err = m.getImageVolumes(ctx, pod, podSandboxConfig, pullSecrets)
+			imageVolumePullResults, err = m.getImageVolumes(ctx, pod, podStatus, podSandboxConfig, pullSecrets)
 			if err != nil {
 				// Don't start any containers until we have all image volumes.
 				logger.Error(err, "Get image volumes for pod failed", "pod", klog.KObj(pod))
@@ -2849,7 +2849,7 @@ func (m *kubeGenericRuntimeManager) toKubeContainerImageVolumes(ctx context.Cont
 	return imageVolumes, nil
 }
 
-func (m *kubeGenericRuntimeManager) getImageVolumes(ctx context.Context, pod *v1.Pod, podSandboxConfig *runtimeapi.PodSandboxConfig, pullSecrets []v1.Secret) (imageVolumePulls, error) {
+func (m *kubeGenericRuntimeManager) getImageVolumes(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, podSandboxConfig *runtimeapi.PodSandboxConfig, pullSecrets []v1.Secret) (imageVolumePulls, error) {
 	logger := klog.FromContext(ctx)
 	if !utilfeature.DefaultFeatureGate.Enabled(features.ImageVolume) {
 		return nil, nil
@@ -2864,13 +2864,21 @@ func (m *kubeGenericRuntimeManager) getImageVolumes(ctx context.Context, pod *v1
 	dynamicVolumesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes)
 	res := make(imageVolumePulls)
 	for _, volume := range pod.Spec.Volumes {
-		if volume.Image == nil || (dynamicVolumesEnabled && !isVolumeMountedInPodSpec(&pod.Spec, volume.Name)) {
+		// Image volumes which are not mounted by any container are not pulled,
+		// because nothing can use them.
+		if volume.Image == nil || !isVolumeMountedInPodSpec(&pod.Spec, volume.Name) {
 			continue
+		}
+
+		pullPolicy := volume.Image.PullPolicy
+		if pullPolicy == v1.PullAlways && m.imageVolumePulledForPod(pod, podStatus, &volume) {
+			logger.V(4).Info("Image volume already pulled for pod, using pull policy IfNotPresent", "pod", klog.KObj(pod), "volumeName", volume.Name)
+			pullPolicy = v1.PullIfNotPresent
 		}
 
 		objectRef, _ := ref.GetReference(legacyscheme.Scheme, pod) // objectRef can be nil, no error check required
 		ref, msg, err := m.imagePuller.EnsureImageExists(
-			ctx, objectRef, pod, volume.Image.Reference, pullSecrets, podSandboxConfig, podRuntimeHandler, volume.Image.PullPolicy,
+			ctx, objectRef, pod, volume.Image.Reference, pullSecrets, podSandboxConfig, podRuntimeHandler, pullPolicy,
 		)
 		if err != nil {
 			logger.Error(err, "Failed to ensure image", "pod", klog.KObj(pod), "volumeName", volume.Name)
@@ -2893,6 +2901,26 @@ func (m *kubeGenericRuntimeManager) getImageVolumes(ctx context.Context, pod *v1
 	}
 
 	return res, nil
+}
+
+// imageVolumePulledForPod returns true if the provided image volume has already
+// been pulled for the pod. If DynamicNodeLocalEphemeralVolumes is enabled,
+// volumes can be added to a running pod, so the actuated state is used: image
+// volumes are only recorded there after they have been successfully pulled.
+// Otherwise, all image volumes are pulled before any container of the pod gets
+// started, so the volume has been pulled if the runtime knows about any
+// container of the pod.
+func (m *kubeGenericRuntimeManager) imageVolumePulledForPod(pod *v1.Pod, podStatus *kubecontainer.PodStatus, volume *v1.Volume) bool {
+	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) {
+		if m.actuatedState == nil {
+			return false
+		}
+		actuatedVolumes, _ := m.actuatedState.GetPodVolumes(pod.UID)
+		return slices.ContainsFunc(actuatedVolumes, func(v v1.Volume) bool {
+			return v.Name == volume.Name && v.Image != nil && v.Image.Reference == volume.Image.Reference
+		})
+	}
+	return podStatus != nil && len(podStatus.ContainerStatuses) > 0
 }
 
 // If a container is still in backoff, the function will return a brief backoff error and
