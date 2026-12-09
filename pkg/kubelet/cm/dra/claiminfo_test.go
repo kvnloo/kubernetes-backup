@@ -21,13 +21,16 @@ import (
 	"errors"
 	"path"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -149,6 +152,7 @@ func TestNewClaimInfoFromClaim(t *testing.T) {
 			if err != nil {
 				t.Errorf("Unexpected error: %v", err)
 			}
+			test.expectedResult.AllocationHash = hashAllocation(test.claim.Status.Allocation)
 			if !reflect.DeepEqual(test.expectedResult, result) {
 				t.Errorf("Expected %+v, but got %+v", test.expectedResult, result)
 			}
@@ -998,4 +1002,113 @@ func TestCheckpointVersionCompatibility(t *testing.T) {
 	assert.Equal(t, "claim-1", olderState[0].ClaimName)
 	assert.Equal(t, "default", olderState[0].Namespace)
 	assert.Contains(t, olderState[0].DriverState, "gpu.com")
+}
+
+func TestHashAllocation(t *testing.T) {
+	base := func() *resourceapi.AllocationResult {
+		return &resourceapi.AllocationResult{
+			Devices: resourceapi.DeviceAllocationResult{
+				Results: []resourceapi.DeviceRequestAllocationResult{
+					{Request: "req", Driver: "driver", Pool: "pool", Device: "dev-0"},
+				},
+			},
+		}
+	}
+	want := hashAllocation(base())
+	if !strings.HasPrefix(want, "v1:") {
+		t.Errorf("expected v1: prefix, got %q", want)
+	}
+
+	// Fields outside the hashed set don't matter.
+	same := base()
+	same.Devices.Results[0].BindingConditions = []string{"cond"}
+	same.Devices.Results[0].AdminAccess = new(true)
+	if got := hashAllocation(same); got != want {
+		t.Errorf("unhashed field changed the hash: %q != %q", got, want)
+	}
+
+	for name, mutate := range map[string]func(*resourceapi.AllocationResult){
+		"class config": func(a *resourceapi.AllocationResult) {
+			a.Devices.Config = []resourceapi.DeviceAllocationConfiguration{{
+				Source: resourceapi.AllocationConfigSourceClass,
+				DeviceConfiguration: resourceapi.DeviceConfiguration{
+					Opaque: &resourceapi.OpaqueDeviceConfiguration{
+						Driver:     "driver",
+						Parameters: runtime.RawExtension{Raw: []byte(`{"a":1}`)},
+					},
+				},
+			}}
+		},
+		"request": func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Request = "other" },
+		"driver":  func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Driver = "other" },
+		"pool":    func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Pool = "other" },
+		"device":  func(a *resourceapi.AllocationResult) { a.Devices.Results[0].Device = "dev-1" },
+		"shareID": func(a *resourceapi.AllocationResult) { a.Devices.Results[0].ShareID = new(types.UID("share")) },
+		"timestamp": func(a *resourceapi.AllocationResult) {
+			a.AllocationTimestamp = &metav1.Time{Time: time.Unix(1000, 0)}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := base()
+			mutate(a)
+			if got := hashAllocation(a); got == want {
+				t.Errorf("changing %s did not change the hash", name)
+			}
+		})
+	}
+}
+
+func TestMatchesAllocation(t *testing.T) {
+	current := hashAllocation(&resourceapi.AllocationResult{})
+	other := hashAllocation(&resourceapi.AllocationResult{AllocationTimestamp: &metav1.Time{Time: time.Unix(1000, 0)}})
+	require.NotEqual(t, current, other)
+
+	for name, tc := range map[string]struct {
+		stored        string
+		wantMatch     bool
+		wantRewritten bool
+	}{
+		"same hash":              {stored: current, wantMatch: true},
+		"same version, differs":  {stored: other, wantMatch: false},
+		"empty (old checkpoint)": {stored: "", wantMatch: true, wantRewritten: true},
+		"other version":          {stored: "v0:" + strings.TrimPrefix(other, allocationHashVersion+":"), wantMatch: true, wantRewritten: true},
+		"no version":             {stored: "abcdef", wantMatch: true, wantRewritten: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			info := &ClaimInfo{ClaimInfoState: state.ClaimInfoState{AllocationHash: tc.stored}}
+			match, rewrite := info.matchesAllocation(current)
+			assert.Equal(t, tc.wantMatch, match)
+			assert.Equal(t, tc.wantRewritten, rewrite)
+			assert.Equal(t, tc.stored, info.AllocationHash, "matchesAllocation must not modify the entry")
+		})
+	}
+}
+
+func TestHashAllocationConfig(t *testing.T) {
+	cfg := func(source resourceapi.AllocationConfigSource, requests []string, params string) resourceapi.DeviceAllocationConfiguration {
+		return resourceapi.DeviceAllocationConfiguration{
+			Source:   source,
+			Requests: requests,
+			DeviceConfiguration: resourceapi.DeviceConfiguration{
+				Opaque: &resourceapi.OpaqueDeviceConfiguration{
+					Driver:     "driver",
+					Parameters: runtime.RawExtension{Raw: []byte(params)},
+				},
+			},
+		}
+	}
+	hash := func(configs ...resourceapi.DeviceAllocationConfiguration) string {
+		return hashAllocation(&resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Config: configs}})
+	}
+	class := resourceapi.AllocationConfigSourceClass
+	claim := resourceapi.AllocationConfigSourceClaim
+
+	assert.Equal(t, hash(cfg(class, nil, `{"a":1,"b":2}`)), hash(cfg(class, nil, "{ \"a\": 1,\n \"b\": 2 }")), "whitespace only")
+	assert.Equal(t, hash(cfg(class, nil, `{}`)), hash(cfg(class, []string{}, `{}`)), "nil vs empty requests")
+	assert.NotEqual(t, hash(cfg(class, nil, `{"a":1}`)), hash(cfg(class, nil, `{"a":2}`)), "param value")
+	assert.NotEqual(t, hash(cfg(class, nil, `{"a":1,"b":2}`)), hash(cfg(class, nil, `{"b":2,"a":1}`)), "key order is kept as stored")
+	assert.NotEqual(t,
+		hash(cfg(class, nil, `{"a":1}`), cfg(claim, nil, `{"a":2}`)),
+		hash(cfg(claim, nil, `{"a":2}`), cfg(class, nil, `{"a":1}`)), "config order")
+	assert.NotEqual(t, hash(cfg(class, nil, `{}`)), hash(), "config presence")
 }

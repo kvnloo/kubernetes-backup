@@ -41,6 +41,12 @@ type ClaimInfoState struct {
 	// PodUIDs is a set of pod UIDs that reference a resource
 	PodUIDs sets.Set[string]
 
+	// AllocationHash identifies the claim allocation this entry was created
+	// for, as "<version>:<hex digest>". It is empty in checkpoints written by
+	// older kubelets and may carry another version after an upgrade. In both
+	// cases the entry is matched by UID only and the hash gets replaced.
+	AllocationHash string `json:",omitempty"`
+
 	// DriverState contains information about all drivers which have allocation
 	// results in the claim, even if they don't provide devices for their results.
 	DriverState map[string]DriverState
