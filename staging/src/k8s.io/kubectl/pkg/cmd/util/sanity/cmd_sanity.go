@@ -120,6 +120,8 @@ func CheckExamples(cmd *cobra.Command) []error {
 	return errors
 }
 
+var flagRE = regexp.MustCompile(`^[a-z]+[a-z\-]*$`)
+
 // CheckFlags checks if the command-line flags are valid
 func CheckFlags(cmd *cobra.Command) []error {
 	allFlagsSlice := []*pflag.Flag{}
@@ -136,15 +138,10 @@ func CheckFlags(cmd *cobra.Command) []error {
 	errors := []error{}
 
 	// check flags long names
-	regex, err := regexp.Compile(`^[a-z]+[a-z\-]*$`)
-	if err != nil {
-		errors = append(errors, fmt.Errorf("command %q: unable to compile regex to check flags", cmd.CommandPath()))
-		return errors
-	}
 	for _, flag := range allFlagsSlice {
 		name := flag.Name
-		if !regex.MatchString(name) {
-			errors = append(errors, fmt.Errorf("command %q: flag name %q is invalid, long form of flag names can only contain lowercase characters or dash (must match %v)", cmd.CommandPath(), name, regex))
+		if !flagRE.MatchString(name) {
+			errors = append(errors, fmt.Errorf("command %q: flag name %q is invalid, long form of flag names can only contain lowercase characters or dash (must match %v)", cmd.CommandPath(), name, flagRE))
 		}
 	}
 
