@@ -22,7 +22,10 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,10 +33,20 @@ import (
 	"time"
 
 	"k8s.io/cli-runtime/pkg/genericclioptions"
+	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"k8s.io/kubectl/pkg/cmd/plugin"
 )
 
 func testClientCertificatePEM(t *testing.T, from, until time.Time) []byte {
+	t.Helper()
+	cert, _ := testClientCertificate(t, from, until)
+	return cert
+}
+
+func testClientCertificate(t *testing.T, from, until time.Time) ([]byte, []byte) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -44,7 +57,12 @@ func testClientCertificatePEM(t *testing.T, from, until time.Time) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	key, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})
 }
 
 func TestClientCertificateWarning(t *testing.T) {
@@ -118,5 +136,83 @@ func TestClientCertificateWarningWithoutStderr(t *testing.T) {
 	}}
 	if got := flags.WrapConfigFn(config); got != config || !wrapped {
 		t.Fatal("expected the original wrapper to run and preserve the config")
+	}
+}
+
+func TestKubectlClientCertificateWarning(t *testing.T) {
+	t.Setenv("KUBERC", "off")
+	now := time.Now().UTC().Truncate(time.Second)
+	from := now.Add(-2 * time.Hour)
+	expired := now.Add(-time.Hour)
+	expiryWarning := "Warning: The configured client certificate expired at " + expired.Format(time.RFC3339) + "\n"
+
+	for _, tc := range []struct {
+		name           string
+		notAfter       time.Time
+		serverWarning  bool
+		wantStderr     string
+		wantExecuteErr string
+	}{
+		{name: "valid", notAfter: now.Add(time.Hour)},
+		{name: "expired", notAfter: expired, wantStderr: expiryWarning},
+		{
+			name:           "expired with server warning",
+			notAfter:       expired,
+			serverWarning:  true,
+			wantStderr:     expiryWarning + "Warning: Test API warning\n",
+			wantExecuteErr: "1 warning received",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const response = "ok\n"
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/readyz" {
+					http.NotFound(w, r)
+					return
+				}
+				if tc.serverWarning {
+					w.Header().Set("Warning", `299 - "Test API warning"`)
+				}
+				fmt.Fprint(w, response)
+			}))
+			defer server.Close()
+
+			cert, key := testClientCertificate(t, from, tc.notAfter)
+			config := clientcmdapi.NewConfig()
+			config.Clusters["test"] = &clientcmdapi.Cluster{
+				Server:                   server.URL,
+				CertificateAuthorityData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}),
+			}
+			config.AuthInfos["test"] = &clientcmdapi.AuthInfo{ClientCertificateData: cert, ClientKeyData: key}
+			config.Contexts["test"] = &clientcmdapi.Context{Cluster: "test", AuthInfo: "test"}
+			config.CurrentContext = "test"
+			path := filepath.Join(t.TempDir(), "kubeconfig")
+			if err := clientcmd.WriteToFile(*config, path); err != nil {
+				t.Fatal(err)
+			}
+
+			streams, _, stdout, stderr := genericiooptions.NewTestIOStreams()
+			t.Cleanup(func() { rest.SetDefaultWarningHandlerWithContext(rest.WarningLogger{}) })
+			args := []string{"--kubeconfig", path, "--warnings-as-errors", "get", "--raw", "/readyz"}
+			command := NewDefaultKubectlCommandWithArgs(KubectlOptions{
+				PluginHandler: NewDefaultPluginHandler(plugin.ValidPluginFilenamePrefixes),
+				Arguments:     append([]string{"kubectl"}, args...),
+				ConfigFlags:   defaultConfigFlags().WithWarningPrinter(streams),
+				IOStreams:     streams,
+			})
+			command.SilenceErrors = true
+			command.SilenceUsage = true
+			command.SetArgs(args)
+			err := command.Execute()
+			if tc.wantExecuteErr == "" && err != nil || tc.wantExecuteErr != "" && (err == nil || err.Error() != tc.wantExecuteErr) {
+				t.Errorf("Execute() error = %v, want %q", err, tc.wantExecuteErr)
+			}
+			if got := stdout.String(); got != response {
+				t.Errorf("stdout = %q, want %q", got, response)
+			}
+			if got := stderr.String(); got != tc.wantStderr {
+				t.Errorf("stderr = %q, want %q", got, tc.wantStderr)
+			}
+		})
 	}
 }
