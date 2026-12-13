@@ -23,6 +23,7 @@ import (
 	"container/heap"
 	"fmt"
 
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 )
 
@@ -30,6 +31,10 @@ import (
 type Item interface {
 	// Size returns the size of the item, used for metrics.
 	Size() int
+	// Type returns the type of the item, used for metrics. Refers to the scheduling entity, which is either 'pod' or 'podgroup'.
+	Type() fwk.EntityKeyType
+	// IsResize returns true if the item represents a deferred in-place pod resize.
+	IsResize() bool
 }
 
 // KeyFunc is a function type to get the key from an object.
@@ -122,12 +127,16 @@ type Heap[T Item] struct {
 func (h *Heap[T]) AddOrUpdate(obj T) {
 	key := h.data.keyFunc(obj)
 	if idx, exists := h.data.keyIndex[key]; exists {
+		if h.metricRecorder != nil {
+			// The new object might have a different size than the stored one.
+			h.metricRecorder.Update(h.data.queue[idx].obj, obj)
+		}
 		h.data.queue[idx].obj = obj
 		heap.Fix(h.data, idx)
 	} else {
 		heap.Push(h.data, &heapItem[T]{obj: obj, key: key})
 		if h.metricRecorder != nil {
-			h.metricRecorder.Add(obj.Size())
+			h.metricRecorder.Add(obj)
 		}
 	}
 }
@@ -138,7 +147,9 @@ func (h *Heap[T]) Delete(obj T) T {
 	if idx, ok := h.data.keyIndex[key]; ok {
 		removed := heap.Remove(h.data, idx).(T)
 		if h.metricRecorder != nil {
-			h.metricRecorder.Add(-obj.Size())
+			// Use the removed object, because the passed obj might be
+			// a lookup object whose size doesn't match the stored one.
+			h.metricRecorder.Remove(removed)
 		}
 		return removed
 	}
@@ -159,7 +170,7 @@ func (h *Heap[T]) Pop() (T, error) {
 	obj := heap.Pop(h.data)
 	typedObj := obj.(T)
 	if h.metricRecorder != nil {
-		h.metricRecorder.Add(-typedObj.Size())
+		h.metricRecorder.Remove(typedObj)
 	}
 	return typedObj, nil
 }

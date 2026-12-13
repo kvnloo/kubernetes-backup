@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/go-logr/logr"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/features"
@@ -37,7 +36,7 @@ var _ State = &stateCheckpoint{}
 
 type stateCheckpoint struct {
 	mux               sync.RWMutex
-	logger            logr.Logger
+	logger            klog.Logger
 	policyName        string
 	cache             State
 	checkpointManager checkpointmanager.CheckpointManager
@@ -46,7 +45,7 @@ type stateCheckpoint struct {
 }
 
 // NewCheckpointState creates new State for keeping track of CPU/pod assignment with checkpoint backend
-func NewCheckpointState(logger logr.Logger, stateDir, checkpointName, policyName string, initialContainers containermap.ContainerMap) (State, error) {
+func NewCheckpointState(logger klog.Logger, stateDir, checkpointName, policyName string, initialContainers containermap.ContainerMap) (State, error) {
 	// we store a logger instance because the checkpointmanager code gets no context yet, so it's pointless to add on our outer layer
 	// since we store a checkpoint, we can use the relatively expensive "WithName".
 	logger = klog.LoggerWithName(logger, "CPUManager state checkpoint")
@@ -70,30 +69,6 @@ func NewCheckpointState(logger logr.Logger, stateDir, checkpointName, policyName
 	}
 
 	return stateCheckpoint, nil
-}
-
-// migrateV1CheckpointToV2Checkpoint() converts checkpoints from the v1 format to the v2 format
-func (sc *stateCheckpoint) migrateV1CheckpointToV2Checkpoint(src *CPUManagerCheckpointV1, dst *CPUManagerCheckpointV2) error {
-	if src.PolicyName != "" {
-		dst.PolicyName = src.PolicyName
-	}
-	if src.DefaultCPUSet != "" {
-		dst.DefaultCPUSet = src.DefaultCPUSet
-	}
-	for containerID, cset := range src.Entries {
-		podUID, containerName, err := sc.initialContainers.GetContainerRef(containerID)
-		if err != nil {
-			return fmt.Errorf("containerID '%v' not found in initial containers list", containerID)
-		}
-		if dst.Entries == nil {
-			dst.Entries = make(map[string]map[string]string)
-		}
-		if _, exists := dst.Entries[podUID]; !exists {
-			dst.Entries[podUID] = make(map[string]string)
-		}
-		dst.Entries[podUID][containerName] = cset
-	}
-	return nil
 }
 
 // migrateV2CheckpointToV3Checkpoint() converts checkpoints from the v2 format to the v3 format
@@ -151,7 +126,9 @@ func (sc *stateCheckpoint) restoreState() error {
 
 	var tmpDefaultCPUSet cpuset.CPUSet
 	var tmpContainerCPUSet cpuset.CPUSet
+	var tmpContainerBaselineCPUSet cpuset.CPUSet
 	tmpAssignments := ContainerCPUAssignments{}
+	tmpBaselines := ContainerCPUBaselines{}
 
 	if sc.policyName != cp.CheckpointData.PolicyName {
 		return fmt.Errorf("configured policy %q differs from state checkpoint policy %q", sc.policyName, cp.CheckpointData.PolicyName)
@@ -169,8 +146,36 @@ func (sc *stateCheckpoint) restoreState() error {
 		}
 	}
 
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingExclusiveCPUs) {
+		if len(cp.CheckpointData.Baselines) > 0 {
+			// restore Baselines from checkpoint data
+			for pod := range cp.CheckpointData.Baselines {
+				tmpBaselines[pod] = make(map[string]ContainerCPUBaseline, len(cp.CheckpointData.Baselines[pod]))
+				for container, cpuBaselines := range cp.CheckpointData.Baselines[pod] {
+					if tmpContainerBaselineCPUSet, err = cpuset.Parse(cpuBaselines.Baseline); err != nil {
+						return fmt.Errorf("could not parse Baseline cpuset %q for container %q in pod %q: %w", cpuBaselines.Baseline, container, pod, err)
+					}
+					tmpBaselines[pod][container] = ContainerCPUBaseline{Baseline: tmpContainerBaselineCPUSet}
+				}
+			}
+		} else {
+			// It's safe to use Entries as Baselines because Baselines are unset only by kubelets
+			// without the in-place vertical resize with exclusive CPUs.
+			// In that case, no resize was possible so the two set are identical by construction.
+			for pod := range tmpAssignments {
+				tmpBaselines[pod] = make(map[string]ContainerCPUBaseline, len(tmpAssignments[pod]))
+				for container, entries := range tmpAssignments[pod] {
+					tmpBaselines[pod][container] = ContainerCPUBaseline{Baseline: entries.Clone()}
+				}
+			}
+		}
+	}
+
 	sc.cache.SetDefaultCPUSet(tmpDefaultCPUSet)
 	sc.cache.SetCPUAssignments(tmpAssignments)
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingExclusiveCPUs) {
+		sc.cache.SetCPUBaselines(tmpBaselines)
+	}
 	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) {
 		sc.cache.SetPodCPUAssignments(cp.CheckpointData.PodEntries)
 	}
@@ -195,7 +200,8 @@ func (sc *stateCheckpoint) loadAndMigrateCheckpointV4() (*CPUManagerCheckpointV4
 
 	if len(checkpointV4.Data) > 0 || checkpointV4.DataChecksum != 0 {
 		// This is a corrupted V4 checkpoint version. Don't fall back to previous versions, but return error.
-		sc.logger.Error(err, "could not load v4 checkpoint, not falling back to previous versions")
+		err = fmt.Errorf("could not load v4 checkpoint: %w", err)
+		sc.logger.Error(err, "not falling back to previous versions")
 		return nil, err
 	}
 
@@ -234,7 +240,7 @@ func (sc *stateCheckpoint) loadAndMigrateCheckpointV3() (*CPUManagerCheckpointV3
 	sc.logger.Info("could not load v3 checkpoint, falling back to v2", "err", err)
 
 	// Try to load as V2.
-	checkpointV2, err := sc.loadAndMigrateCheckpointV2()
+	checkpointV2, err := sc.loadCheckpointV2()
 	if err != nil {
 		return nil, err
 	}
@@ -249,44 +255,18 @@ func (sc *stateCheckpoint) loadAndMigrateCheckpointV3() (*CPUManagerCheckpointV3
 	return checkpointV3, nil
 }
 
-func (sc *stateCheckpoint) loadAndMigrateCheckpointV2() (*CPUManagerCheckpointV2, error) {
-	sc.logger.Info("trying to load v2 CPU manager checkpoint")
+// loadCheckpointV2 loads the checkpoint in V2.
+// This is the oldest supported version so there is no try to migrate from V1.
+func (sc *stateCheckpoint) loadCheckpointV2() (*CPUManagerCheckpointV2, error) {
+	sc.logger.Info("trying to load v2 cpu manager checkpoint")
 	checkpointV2 := newCPUManagerCheckpointV2()
 	err := sc.checkpointManager.GetCheckpoint(sc.checkpointName, checkpointV2)
 	if err == nil {
 		return checkpointV2, nil
 	}
-	if errors.Is(err, cperrors.ErrCheckpointNotFound) {
-		return nil, err
-	}
 
-	// Log the V2 load error and fall back to V1.
-	sc.logger.Info("could not load v2 checkpoint, falling back to v1", "err", err)
-
-	// Try to load as V1.
-	checkpointV1, err := sc.loadCheckpointV1()
-	if err == nil {
-		// Loaded V1, now migrate V1 -> V2.
-		sc.logger.Info("migrating CPU manager checkpoint from v1 to v2")
-		tmpV2 := newCPUManagerCheckpointV2()
-		if migrationErr := sc.migrateV1CheckpointToV2Checkpoint(checkpointV1, tmpV2); migrationErr != nil {
-			return nil, fmt.Errorf("failed to migrate checkpoint from v1 to v2: %w", migrationErr)
-		}
-		return tmpV2, nil
-	}
-
-	// All attempts failed. Return the last error we got (from the V1 read attempt).
+	// All attempts failed. Return the last error we got.
 	return nil, err
-}
-
-func (sc *stateCheckpoint) loadCheckpointV1() (*CPUManagerCheckpointV1, error) {
-	sc.logger.Info("trying to load v1 CPU manager checkpoint")
-	checkpointV1 := newCPUManagerCheckpointV1()
-	err := sc.checkpointManager.GetCheckpoint(sc.checkpointName, checkpointV1)
-	if err != nil {
-		return nil, err
-	}
-	return checkpointV1, nil
 }
 
 // saves state to a checkpoint, caller is responsible for locking
@@ -294,12 +274,20 @@ func (sc *stateCheckpoint) storeState() error {
 	checkpoint := newCPUManagerCheckpoint()
 	checkpoint.CheckpointData.PolicyName = sc.policyName
 	checkpoint.CheckpointData.DefaultCPUSet = sc.cache.GetDefaultCPUSet().String()
-
 	assignments := sc.cache.GetCPUAssignments()
 	for pod := range assignments {
 		checkpoint.CheckpointData.Entries[pod] = make(map[string]string, len(assignments[pod]))
 		for container, cset := range assignments[pod] {
 			checkpoint.CheckpointData.Entries[pod][container] = cset.String()
+		}
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingExclusiveCPUs) {
+		baselines := sc.cache.GetCPUBaselines()
+		for pod := range baselines {
+			checkpoint.CheckpointData.Baselines[pod] = make(map[string]ContainerCPUs, len(baselines[pod]))
+			for container, cpuAllocation := range baselines[pod] {
+				checkpoint.CheckpointData.Baselines[pod][container] = ContainerCPUs{Baseline: cpuAllocation.Baseline.String()}
+			}
 		}
 	}
 
@@ -450,5 +438,44 @@ func (sc *stateCheckpoint) ClearState() {
 	err := sc.storeState()
 	if err != nil {
 		sc.logger.Error(err, "Failed to store state to checkpoint")
+	}
+}
+
+// GetBaselineCPUSet returns container-level CPU assignment recorded at admission time, prior to any resize
+func (sc *stateCheckpoint) GetBaselineCPUSet(podUID string, containerName string) (cpuset.CPUSet, bool) {
+	sc.mux.RLock()
+	defer sc.mux.RUnlock()
+
+	return sc.cache.GetBaselineCPUSet(podUID, containerName)
+}
+
+// GetCPUBaselines returns container-level CPU assignments recorded at admission time, prior to any resize, for all containers
+func (sc *stateCheckpoint) GetCPUBaselines() ContainerCPUBaselines {
+	sc.mux.RLock()
+	defer sc.mux.RUnlock()
+
+	return sc.cache.GetCPUBaselines()
+}
+
+// SetCPUBaselines stores container-level CPU assignments recorded at admission time, prior to any resize, for all containers
+func (sc *stateCheckpoint) SetCPUBaselines(a ContainerCPUBaselines) {
+	sc.mux.Lock()
+	defer sc.mux.Unlock()
+	sc.cache.SetCPUBaselines(a)
+	err := sc.storeState()
+	if err != nil {
+		sc.logger.Error(err, "Failed to store state to checkpoint")
+	}
+}
+
+// CommitPendingResize applies the pending resize with a single write of the
+// checkpoint, so that a kubelet restart never sees the resize half applied.
+func (sc *stateCheckpoint) CommitPendingResize(pending PendingResize) {
+	sc.mux.Lock()
+	defer sc.mux.Unlock()
+	sc.cache.CommitPendingResize(pending)
+	err := sc.storeState()
+	if err != nil {
+		sc.logger.Error(err, "Failed to store state to checkpoint", "podUID", pending.PodUID)
 	}
 }

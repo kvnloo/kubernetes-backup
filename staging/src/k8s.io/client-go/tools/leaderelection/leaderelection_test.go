@@ -745,6 +745,111 @@ func TestReleaseMethodCallsGet(t *testing.T) {
 	}
 }
 
+// TestReleaseDoesNotClearAnotherHolder verifies that release leaves the lease
+// alone when the server says someone else holds it, even if this elector's
+// cached record still names it as the holder, as it can after an outage.
+func TestReleaseDoesNotClearAnotherHolder(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	objectType := "leases"
+
+	lockMeta := metav1.ObjectMeta{Namespace: "foo", Name: "bar"}
+	resourceLockConfig := rl.ResourceLockConfig{
+		Identity:      "baz",
+		EventRecorder: record.NewFakeRecorder(100),
+	}
+	c := &fake.Clientset{}
+	c.AddReactor("get", objectType, func(action fakeclient.Action) (bool, runtime.Object, error) {
+		return true, createLockObject(t, objectType, action.GetNamespace(), action.(fakeclient.GetAction).GetName(), &rl.LeaderElectionRecord{
+			HolderIdentity:       "other",
+			LeaseDurationSeconds: 10,
+		}), nil
+	})
+	c.AddReactor("update", objectType, func(action fakeclient.Action) (bool, runtime.Object, error) {
+		t.Errorf("release must not update a lease held by someone else")
+		return true, action.(fakeclient.UpdateAction).GetObject(), nil
+	})
+
+	le := &LeaderElector{
+		config: LeaderElectionConfig{
+			Lock: &rl.LeaseLock{
+				LeaseMeta:  lockMeta,
+				LockConfig: resourceLockConfig,
+				Client:     c.CoordinationV1(),
+			},
+			LeaseDuration: 10 * time.Second,
+			Callbacks:     LeaderCallbacks{OnNewLeader: func(l string) {}},
+		},
+		// Stale cache: the last record this elector observed named it as holder.
+		observedRecord: rl.LeaderElectionRecord{HolderIdentity: "baz"},
+		observedTime:   time.Now(),
+		clock:          clock.RealClock{},
+		metrics:        globalMetricsFactory.newLeaderMetrics(),
+	}
+
+	if !le.release(logger) {
+		t.Errorf("expected release to report success without touching the lease")
+	}
+}
+
+// TestReleaseRetriesOnConflict verifies that release retries when the
+// Update call returns a conflict error (e.g. from an inflight renew).
+func TestReleaseRetriesOnConflict(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	objectType := "leases"
+	var conflicted bool
+
+	lockMeta := metav1.ObjectMeta{Namespace: "foo", Name: "bar"}
+	recorder := record.NewFakeRecorder(100)
+	resourceLockConfig := rl.ResourceLockConfig{
+		Identity:      "baz",
+		EventRecorder: recorder,
+	}
+	c := &fake.Clientset{}
+	c.AddReactor("get", objectType, func(action fakeclient.Action) (bool, runtime.Object, error) {
+		return true, createLockObject(t, objectType, action.GetNamespace(), action.(fakeclient.GetAction).GetName(), &rl.LeaderElectionRecord{
+			HolderIdentity:       "baz",
+			LeaseDurationSeconds: 10,
+		}), nil
+	})
+	c.AddReactor("update", objectType, func(action fakeclient.Action) (bool, runtime.Object, error) {
+		if !conflicted {
+			conflicted = true
+			return true, nil, errors.NewConflict(coordinationv1.Resource("leases"), "bar", fmt.Errorf("the object has been modified"))
+		}
+		return true, action.(fakeclient.UpdateAction).GetObject(), nil
+	})
+
+	lock := &rl.LeaseLock{
+		LeaseMeta:  lockMeta,
+		LockConfig: resourceLockConfig,
+		Client:     c.CoordinationV1(),
+	}
+	lec := LeaderElectionConfig{
+		Lock:          lock,
+		LeaseDuration: 10 * time.Second,
+		RenewDeadline: 5 * time.Second,
+		Callbacks: LeaderCallbacks{
+			OnNewLeader: func(l string) {},
+		},
+	}
+	observedRawRecord := GetRawRecordOrDie(t, objectType, rl.LeaderElectionRecord{HolderIdentity: "baz"})
+	le := &LeaderElector{
+		config:            lec,
+		observedRecord:    rl.LeaderElectionRecord{HolderIdentity: "baz"},
+		observedRawRecord: observedRawRecord,
+		observedTime:      time.Now(),
+		clock:             clock.RealClock{},
+		metrics:           globalMetricsFactory.newLeaderMetrics(),
+	}
+
+	if !le.release(logger) {
+		t.Error("release should have succeeded after retrying on conflict")
+	}
+	if !conflicted {
+		t.Error("expected conflict to have occurred")
+	}
+}
+
 func TestReleaseOnCancellation_Leases(t *testing.T) {
 	testReleaseOnCancellation(t, "leases")
 }

@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/metrics"
 )
 
 func testHeapObjectKeyFunc(obj testHeapObject) string {
@@ -39,23 +41,31 @@ func (obj testHeapObject) Size() int {
 	return obj.size
 }
 
+func (obj testHeapObject) Type() fwk.EntityKeyType {
+	return fwk.EntityKeyType("test")
+}
+
+func (obj testHeapObject) IsResize() bool {
+	return false
+}
+
 type testMetricRecorder int
 
-func (tmr *testMetricRecorder) Add(val int) {
+func (tmr *testMetricRecorder) Add(entity metrics.Entity) {
 	if tmr != nil {
-		*tmr += testMetricRecorder(val)
+		*tmr += testMetricRecorder(entity.Size())
 	}
 }
 
-func (tmr *testMetricRecorder) Inc() {
+func (tmr *testMetricRecorder) Remove(entity metrics.Entity) {
 	if tmr != nil {
-		*tmr++
+		*tmr -= testMetricRecorder(entity.Size())
 	}
 }
 
-func (tmr *testMetricRecorder) Dec() {
+func (tmr *testMetricRecorder) Update(oldEntity, newEntity metrics.Entity) {
 	if tmr != nil {
-		*tmr--
+		*tmr += testMetricRecorder(newEntity.Size() - oldEntity.Size())
 	}
 }
 
@@ -744,6 +754,18 @@ func TestHeapWithRecorder(t *testing.T) {
 	}
 	if *metricRecorder != 7 {
 		t.Errorf("expected count to be 7 (3+4) but got %d", *metricRecorder)
+	}
+	// Update an existing item with a different size.
+	h.AddOrUpdate(mkHeapObj("baz", 100, 5))
+	if *metricRecorder != 9 {
+		t.Errorf("expected count to be 9 (5+4) but got %d", *metricRecorder)
+	}
+	// Delete an item using a lookup object whose size doesn't match the stored one.
+	if obj := h.Delete(mkHeapObj("baz", 100, 0)); obj.name == "" {
+		t.Fatalf("Failed to delete item")
+	}
+	if *metricRecorder != 4 {
+		t.Errorf("expected count to be 4 but got %d", *metricRecorder)
 	}
 
 	h.metricRecorder.Clear()
