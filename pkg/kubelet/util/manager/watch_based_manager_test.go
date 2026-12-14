@@ -106,8 +106,8 @@ func TestSecretCache(t *testing.T) {
 	fakeClock := testingclock.NewFakeClock(time.Now())
 	store := newSecretCache(tCtx, fakeClient, fakeClock, time.Minute)
 
-	store.AddReference("ns", "name", "pod")
-	_, err := store.Get("ns", "name")
+	store.AddReference(tCtx, "ns", "name", "pod")
+	_, err := store.Get(tCtx, "ns", "name")
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("Expected NotFound error, got: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestSecretCache(t *testing.T) {
 	}
 	fakeWatch.Add(secret)
 	getFn := func(_ context.Context) (bool, error) {
-		object, err := store.Get("ns", "name")
+		object, err := store.Get(tCtx, "ns", "name")
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return false, nil
@@ -139,7 +139,7 @@ func TestSecretCache(t *testing.T) {
 	// Eventually we should observer secret deletion.
 	fakeWatch.Delete(secret)
 	getFn = func(_ context.Context) (bool, error) {
-		_, err := store.Get("ns", "name")
+		_, err := store.Get(tCtx, "ns", "name")
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return true, nil
@@ -155,7 +155,7 @@ func TestSecretCache(t *testing.T) {
 	}
 
 	store.DeleteReference("ns", "name", "pod")
-	_, err = store.Get("ns", "name")
+	_, err = store.Get(tCtx, "ns", "name")
 	if err == nil || !strings.Contains(err.Error(), "not registered") {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestSecretCacheMultipleRegistrations(t *testing.T) {
 	fakeClock := testingclock.NewFakeClock(time.Now())
 	store := newSecretCache(tCtx, fakeClient, fakeClock, time.Minute)
 
-	store.AddReference("ns", "name", "pod")
+	store.AddReference(tCtx, "ns", "name", "pod")
 	// This should trigger List and Watch actions eventually.
 	actionsFn := func(_ context.Context) (bool, error) {
 		actions := fakeClient.Actions()
@@ -202,7 +202,7 @@ func TestSecretCacheMultipleRegistrations(t *testing.T) {
 
 	// Next registrations shouldn't trigger any new actions.
 	for i := 0; i < 20; i++ {
-		store.AddReference("ns", "name", types.UID(fmt.Sprintf("pod-%d", i)))
+		store.AddReference(tCtx, "ns", "name", types.UID(fmt.Sprintf("pod-%d", i)))
 		store.DeleteReference("ns", "name", types.UID(fmt.Sprintf("pod-%d", i)))
 	}
 	actions := fakeClient.Actions()
@@ -210,7 +210,7 @@ func TestSecretCacheMultipleRegistrations(t *testing.T) {
 
 	// Final delete also doesn't trigger any action.
 	store.DeleteReference("ns", "name", "pod")
-	_, err := store.Get("ns", "name")
+	_, err := store.Get(tCtx, "ns", "name")
 	if err == nil || !strings.Contains(err.Error(), "not registered") {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -307,12 +307,12 @@ func TestImmutableSecretStopsTheReflector(t *testing.T) {
 			}
 
 			// AddReference should start reflector.
-			store.AddReference("ns", "name", "pod")
+			store.AddReference(tCtx, "ns", "name", "pod")
 			if err := wait.PollUntilContextCancel(tCtx, 10*time.Millisecond, false, itemExists); err != nil {
 				t.Errorf("item wasn't added to cache")
 			}
 
-			obj, err := store.Get("ns", "name")
+			obj, err := store.Get(tCtx, "ns", "name")
 			if tc.initial != nil {
 				assert.True(t, apiequality.Semantic.DeepEqual(tc.initial, obj))
 			} else {
@@ -329,7 +329,7 @@ func TestImmutableSecretStopsTheReflector(t *testing.T) {
 
 			// Eventually Get should return that secret.
 			getFn := func(_ context.Context) (bool, error) {
-				object, err := store.Get("ns", "name")
+				object, err := store.Get(tCtx, "ns", "name")
 				if err != nil {
 					if apierrors.IsNotFound(err) {
 						return false, nil
@@ -399,12 +399,12 @@ func TestMaxIdleTimeStopsTheReflector(t *testing.T) {
 	}
 
 	// AddReference should start reflector.
-	store.AddReference("ns", "name", "pod")
+	store.AddReference(tCtx, "ns", "name", "pod")
 	if err := wait.PollUntilContextCancel(tCtx, 10*time.Millisecond, false, itemExists); err != nil {
 		t.Errorf("item wasn't added to cache")
 	}
 
-	obj, _ := store.Get("ns", "name")
+	obj, _ := store.Get(tCtx, "ns", "name")
 	assert.True(t, apiequality.Semantic.DeepEqual(secret, obj))
 
 	assert.True(t, reflectorRunning())
@@ -415,17 +415,17 @@ func TestMaxIdleTimeStopsTheReflector(t *testing.T) {
 	// Reflector should already be stopped for maxIdleTime exceeded.
 	assert.False(t, reflectorRunning())
 
-	obj, _ = store.Get("ns", "name")
+	obj, _ = store.Get(tCtx, "ns", "name")
 	assert.True(t, apiequality.Semantic.DeepEqual(secret, obj))
 	// Reflector should reRun after get secret again.
 	assert.True(t, reflectorRunning())
 
 	fakeClock.Step(20 * time.Second)
-	_, _ = store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	fakeClock.Step(20 * time.Second)
-	_, _ = store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	fakeClock.Step(20 * time.Second)
-	_, _ = store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	store.startRecycleIdleWatch()
 
 	// Reflector should be running when the get function is called periodically.
@@ -493,7 +493,7 @@ func TestReflectorNotStoppedOnSlowInitialization(t *testing.T) {
 	}
 
 	// AddReference should start reflector.
-	store.AddReference("ns", "name", "pod")
+	store.AddReference(tCtx, "ns", "name", "pod")
 	if err := wait.PollUntilContextCancel(tCtx, 10*time.Millisecond, false, itemExists); err != nil {
 		t.Errorf("item wasn't added to cache")
 	}
@@ -506,7 +506,7 @@ func TestReflectorNotStoppedOnSlowInitialization(t *testing.T) {
 	assert.True(t, reflectorRunning())
 	initialized, _ := reflectorInitialized(tCtx)
 	assert.False(t, initialized)
-	_, err := store.Get("ns", "name")
+	_, err := store.Get(tCtx, "ns", "name")
 	if err == nil || !strings.Contains(err.Error(), "failed to sync") {
 		t.Errorf("Expected failed to sync error, got: %v", err)
 	}
@@ -523,7 +523,7 @@ func TestReflectorNotStoppedOnSlowInitialization(t *testing.T) {
 	store.startRecycleIdleWatch()
 	assert.True(t, reflectorRunning())
 
-	obj, _ := store.Get("ns", "name")
+	obj, _ := store.Get(tCtx, "ns", "name")
 	assert.True(t, apiequality.Semantic.DeepEqual(secret, obj))
 }
 
@@ -628,7 +628,7 @@ func TestRefMapHandlesReferencesCorrectly(t *testing.T) {
 				expect := tc.expects[i]
 				switch step.action {
 				case "add":
-					store.AddReference(step.ns, step.name, step.referencedFrom)
+					store.AddReference(tCtx, step.ns, step.name, step.referencedFrom)
 				case "delete":
 					store.DeleteReference(step.ns, step.name, step.referencedFrom)
 				default:
@@ -661,7 +661,7 @@ func TestUnSupportWatchListSemantics(t *testing.T) {
 	defer cancel()
 	target := newSecretCache(tCtx, fakeClient, fakeClock, time.Minute)
 
-	ret := target.newReflectorLocked("ns", "obj")
+	ret := target.newReflectorLocked(tCtx, "ns", "obj")
 	defer ret.stop()
 
 	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 3*time.Second, true, func(ctx context.Context) (bool, error) {
@@ -729,7 +729,7 @@ func TestWatchListSemanticsSimple(t *testing.T) {
 	defer cancel()
 	target := newSecretCache(tCtx, client, fakeClock, time.Second)
 
-	ret := target.newReflectorLocked("ns", "obj")
+	ret := target.newReflectorLocked(tCtx, "ns", "obj")
 	defer ret.stop()
 
 	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 3*time.Second, true, func(ctx context.Context) (bool, error) {

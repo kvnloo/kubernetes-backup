@@ -2324,10 +2324,10 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 	// ensure the kubelet knows about referenced secrets or configmaps used by the pod
 	if !kl.podWorkers.IsPodTerminationRequested(pod.UID) {
 		if kl.secretManager != nil {
-			kl.secretManager.RegisterPod(pod)
+			kl.secretManager.RegisterPod(ctx, pod)
 		}
 		if kl.configMapManager != nil {
-			kl.configMapManager.RegisterPod(pod)
+			kl.configMapManager.RegisterPod(ctx, pod)
 		}
 	}
 
@@ -2431,7 +2431,7 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 	kl.containerRuntime.InitializeActuatedPod(logger, pod, podStatus)
 
 	// Fetch the pull secrets for the pod
-	pullSecrets, missingPullSecretNames := kl.getPullSecretsForPod(logger, pod)
+	pullSecrets, missingPullSecretNames := kl.getPullSecretsForPod(ctx, pod)
 
 	// Pull the OCI security profiles of a pod that has not started before the
 	// runtime prepares resources or creates the sandbox, so that a failed pull
@@ -3322,10 +3322,10 @@ func (kl *Kubelet) HandlePodUpdates(ctx context.Context, pods []*v1.Pod) {
 			allocatedPod, _ := kl.allocationManager.GetAllocatedPod(pod)
 			if !kl.podWorkers.IsPodTerminationRequested(pod.UID) {
 				if kl.secretManager != nil {
-					kl.secretManager.RegisterPod(allocatedPod)
+					kl.secretManager.RegisterPod(ctx, allocatedPod)
 				}
 				if kl.configMapManager != nil {
-					kl.configMapManager.RegisterPod(allocatedPod)
+					kl.configMapManager.RegisterPod(ctx, allocatedPod)
 				}
 			}
 			kl.podCertificateManager.TrackPod(ctx, allocatedPod)

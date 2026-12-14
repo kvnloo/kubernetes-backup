@@ -24,6 +24,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/kubernetes/pkg/kubelet/util/manager"
@@ -44,7 +45,7 @@ type Manager interface {
 	// i.e. should not block on network operations.
 
 	// RegisterPod registers all configmaps from a given pod.
-	RegisterPod(pod *v1.Pod)
+	RegisterPod(ctx context.Context, pod *v1.Pod)
 
 	// UnregisterPod unregisters configmaps from a given pod that are not
 	// used by any other registered pod.
@@ -66,7 +67,7 @@ func (s *simpleConfigMapManager) GetConfigMap(ctx context.Context, namespace, na
 	return s.kubeClient.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
-func (s *simpleConfigMapManager) RegisterPod(pod *v1.Pod) {
+func (s *simpleConfigMapManager) RegisterPod(ctx context.Context, pod *v1.Pod) {
 }
 
 func (s *simpleConfigMapManager) UnregisterPod(pod *v1.Pod) {
@@ -80,8 +81,8 @@ type configMapManager struct {
 	manager manager.Manager
 }
 
-func (c *configMapManager) GetConfigMap(_ context.Context, namespace, name string) (*v1.ConfigMap, error) {
-	object, err := c.manager.GetObject(namespace, name)
+func (c *configMapManager) GetConfigMap(ctx context.Context, namespace, name string) (*v1.ConfigMap, error) {
+	object, err := c.manager.GetObject(ctx, namespace, name)
 	if err != nil {
 		return nil, err
 	}
@@ -91,8 +92,8 @@ func (c *configMapManager) GetConfigMap(_ context.Context, namespace, name strin
 	return nil, fmt.Errorf("unexpected object type: %v", object)
 }
 
-func (c *configMapManager) RegisterPod(pod *v1.Pod) {
-	c.manager.RegisterPod(pod)
+func (c *configMapManager) RegisterPod(ctx context.Context, pod *v1.Pod) {
+	c.manager.RegisterPod(ctx, pod)
 }
 
 func (c *configMapManager) UnregisterPod(pod *v1.Pod) {
@@ -137,6 +138,7 @@ func NewCachingConfigMapManager(ctx context.Context, kubeClient clientset.Interf
 //     referenced objects that aren't referenced from other registered pods
 //   - every GetObject() returns a value from local cache propagated via watches
 func NewWatchingConfigMapManager(ctx context.Context, kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
+	logger := klog.FromContext(ctx)
 	listConfigMap := func(namespace string, opts metav1.ListOptions) (runtime.Object, error) {
 		return kubeClient.CoreV1().ConfigMaps(namespace).List(ctx, opts)
 	}
@@ -157,6 +159,6 @@ func NewWatchingConfigMapManager(ctx context.Context, kubeClient clientset.Inter
 	}
 	gr := corev1.Resource("configmap")
 	return &configMapManager{
-		manager: manager.NewWatchBasedManager(listConfigMap, watchConfigMap, newConfigMap, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getConfigMapNames),
+		manager: manager.NewWatchBasedManager(logger, listConfigMap, watchConfigMap, newConfigMap, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getConfigMapNames),
 	}
 }
