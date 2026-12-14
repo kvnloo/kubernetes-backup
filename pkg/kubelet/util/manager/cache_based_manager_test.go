@@ -45,7 +45,8 @@ import (
 )
 
 func checkObject(t *testing.T, store *objectStore, ns, name string, shouldExist bool) {
-	_, err := store.Get(ns, name)
+	tCtx := ktesting.Init(t)
+	_, err := store.Get(tCtx, ns, name)
 	if shouldExist && err != nil {
 		t.Errorf("unexpected actions: %#v", err)
 	}
@@ -91,23 +92,23 @@ func TestSecretStore(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	fakeClient := &fake.Clientset{}
 	store := newSecretStore(tCtx, fakeClient, clock.RealClock{}, noObjectTTL, 0)
-	store.AddReference("ns1", "name1", "pod1")
-	store.AddReference("ns2", "name2", "pod2")
-	store.AddReference("ns1", "name1", "pod3")
-	store.AddReference("ns1", "name1", "pod4")
+	store.AddReference(tCtx, "ns1", "name1", "pod1")
+	store.AddReference(tCtx, "ns2", "name2", "pod2")
+	store.AddReference(tCtx, "ns1", "name1", "pod3")
+	store.AddReference(tCtx, "ns1", "name1", "pod4")
 	store.DeleteReference("ns1", "name1", "pod1")
 	store.DeleteReference("ns2", "name2", "pod2")
-	store.AddReference("ns3", "name3", "pod5")
+	store.AddReference(tCtx, "ns3", "name3", "pod5")
 
 	// Adds don't issue Get requests.
 	actions := fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected actions")
 	// Should issue Get request
-	store.Get("ns1", "name1")
+	_, _ = store.Get(tCtx, "ns1", "name1")
 	// Shouldn't issue Get request, as secret is not registered
-	store.Get("ns2", "name2")
+	_, _ = store.Get(tCtx, "ns2", "name2")
 	// Should issue Get request
-	store.Get("ns3", "name3")
+	_, _ = store.Get(tCtx, "ns3", "name3")
 
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 2, "unexpected actions")
@@ -126,13 +127,13 @@ func TestSecretStoreDeletingSecret(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	fakeClient := &fake.Clientset{}
 	store := newSecretStore(tCtx, fakeClient, clock.RealClock{}, noObjectTTL, 0)
-	store.AddReference("ns", "name", "pod")
+	store.AddReference(tCtx, "ns", "name", "pod")
 
 	result := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "name", ResourceVersion: "10"}}
 	fakeClient.AddReactor("get", "secrets", func(action core.Action) (bool, runtime.Object, error) {
 		return true, result, nil
 	})
-	secret, err := store.Get("ns", "name")
+	secret, err := store.Get(tCtx, "ns", "name")
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
 	}
@@ -143,7 +144,7 @@ func TestSecretStoreDeletingSecret(t *testing.T) {
 	fakeClient.PrependReactor("get", "secrets", func(action core.Action) (bool, runtime.Object, error) {
 		return true, &v1.Secret{}, apierrors.NewNotFound(v1.Resource("secret"), "name")
 	})
-	secret, err = store.Get("ns", "name")
+	secret, err = store.Get(tCtx, "ns", "name")
 	if err == nil || !apierrors.IsNotFound(err) {
 		t.Errorf("Unexpected error: %v", err)
 	}
@@ -159,7 +160,7 @@ func TestSecretStoreGetAlwaysRefresh(t *testing.T) {
 	store := newSecretStore(tCtx, fakeClient, fakeClock, noObjectTTL, 0)
 
 	for i := 0; i < 10; i++ {
-		store.AddReference(fmt.Sprintf("ns-%d", i), fmt.Sprintf("name-%d", i), types.UID(fmt.Sprintf("pod-%d", i)))
+		store.AddReference(tCtx, fmt.Sprintf("ns-%d", i), fmt.Sprintf("name-%d", i), types.UID(fmt.Sprintf("pod-%d", i)))
 	}
 	fakeClient.ClearActions()
 
@@ -167,7 +168,7 @@ func TestSecretStoreGetAlwaysRefresh(t *testing.T) {
 	wg.Add(100)
 	for i := 0; i < 100; i++ {
 		go func(i int) {
-			store.Get(fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
+			_, _ = store.Get(tCtx, fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
 			wg.Done()
 		}(i)
 	}
@@ -187,7 +188,7 @@ func TestSecretStoreGetNeverRefresh(t *testing.T) {
 	store := newSecretStore(tCtx, fakeClient, fakeClock, noObjectTTL, time.Minute)
 
 	for i := 0; i < 10; i++ {
-		store.AddReference(fmt.Sprintf("ns-%d", i), fmt.Sprintf("name-%d", i), types.UID(fmt.Sprintf("pod-%d", i)))
+		store.AddReference(tCtx, fmt.Sprintf("ns-%d", i), fmt.Sprintf("name-%d", i), types.UID(fmt.Sprintf("pod-%d", i)))
 	}
 	fakeClient.ClearActions()
 
@@ -195,7 +196,7 @@ func TestSecretStoreGetNeverRefresh(t *testing.T) {
 	wg.Add(100)
 	for i := 0; i < 100; i++ {
 		go func(i int) {
-			store.Get(fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
+			_, _ = store.Get(tCtx, fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
 			wg.Done()
 		}(i)
 	}
@@ -217,31 +218,31 @@ func TestCustomTTL(t *testing.T) {
 	fakeClock := testingclock.NewFakeClock(time.Time{})
 	store := newSecretStore(tCtx, fakeClient, fakeClock, customTTL, time.Minute)
 
-	store.AddReference("ns", "name", "pod")
-	store.Get("ns", "name")
+	store.AddReference(tCtx, "ns", "name", "pod")
+	_, _ = store.Get(tCtx, "ns", "name")
 	fakeClient.ClearActions()
 
 	// Set 0-ttl and see if that works.
 	ttl = time.Duration(0)
 	ttlExists = true
-	store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	actions := fakeClient.Actions()
 	assert.Len(t, actions, 1, "unexpected actions")
 	fakeClient.ClearActions()
 
 	// Set 5-minute ttl and see if this works.
 	ttl = time.Duration(5) * time.Minute
-	store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	actions = fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected actions")
 	// Still no effect after 4 minutes.
 	fakeClock.Step(4 * time.Minute)
-	store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	actions = fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected actions")
 	// Now it should have an effect.
 	fakeClock.Step(time.Minute)
-	store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 1, "unexpected actions")
 	fakeClient.ClearActions()
@@ -249,12 +250,12 @@ func TestCustomTTL(t *testing.T) {
 	// Now remove the custom ttl and see if that works.
 	ttlExists = false
 	fakeClock.Step(55 * time.Second)
-	store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	actions = fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected action")
 	// Pass the minute and it should be triggered now.
 	fakeClock.Step(5 * time.Second)
-	store.Get("ns", "name")
+	_, _ = store.Get(tCtx, "ns", "name")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 1, "unexpected actions")
 }
@@ -404,11 +405,11 @@ func TestCacheInvalidation(t *testing.T) {
 			{envVarNames: []string{"s2"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s1))
 	// Fetch both secrets - this should trigger get operations.
-	store.Get("ns1", "s1")
-	store.Get("ns1", "s10")
-	store.Get("ns1", "s2")
+	_, _ = store.Get(tCtx, "ns1", "s1")
+	_, _ = store.Get(tCtx, "ns1", "s10")
+	_, _ = store.Get(tCtx, "ns1", "s2")
 	actions := fakeClient.Actions()
 	assert.Len(t, actions, 3, "unexpected number of actions")
 	fakeClient.ClearActions()
@@ -422,24 +423,24 @@ func TestCacheInvalidation(t *testing.T) {
 			{envVarNames: []string{"s3"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s2))
 	// Fetch only s3 and s20 secrets - this should trigger get operations.
-	store.Get("ns1", "s1")
-	store.Get("ns1", "s2")
-	store.Get("ns1", "s20")
-	store.Get("ns1", "s3")
+	_, _ = store.Get(tCtx, "ns1", "s1")
+	_, _ = store.Get(tCtx, "ns1", "s2")
+	_, _ = store.Get(tCtx, "ns1", "s20")
+	_, _ = store.Get(tCtx, "ns1", "s3")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 2, "unexpected actions")
 	fakeClient.ClearActions()
 
 	// Create a new pod that is refencing the first three secrets - those should
 	// be invalidated.
-	manager.RegisterPod(podWithSecrets("ns1", "name2", s1))
-	store.Get("ns1", "s1")
-	store.Get("ns1", "s10")
-	store.Get("ns1", "s2")
-	store.Get("ns1", "s20")
-	store.Get("ns1", "s3")
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name2", s1))
+	_, _ = store.Get(tCtx, "ns1", "s1")
+	_, _ = store.Get(tCtx, "ns1", "s10")
+	_, _ = store.Get(tCtx, "ns1", "s2")
+	_, _ = store.Get(tCtx, "ns1", "s20")
+	_, _ = store.Get(tCtx, "ns1", "s3")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 3, "unexpected actions")
 	fakeClient.ClearActions()
@@ -462,12 +463,12 @@ func TestResourceContentExpired(t *testing.T) {
 	}
 
 	// emulate a requested resource content that has expired from the server
-	manager.RegisterPod(podWithSecrets("dummy-ns", "dummy-name", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("dummy-ns", "dummy-name", s1))
 	fakeClient.PrependReactor("get", "secrets", func(action core.Action) (bool, runtime.Object, error) {
 		return true, &v1.Secret{}, apierrors.NewResourceExpired("expired")
 	})
 	// should fail to fetch the latest object
-	_, err := manager.GetObject("dummy-ns", "s1")
+	_, err := manager.GetObject(tCtx, "dummy-ns", "s1")
 	assert.Error(t, err)
 }
 
@@ -492,11 +493,11 @@ func TestRegisterIdempotence(t *testing.T) {
 		return item.refCount
 	}
 
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s1))
 	assert.Equal(t, 1, refs("ns1", "s1"))
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s1))
 	assert.Equal(t, 1, refs("ns1", "s1"))
-	manager.RegisterPod(podWithSecrets("ns1", "name2", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name2", s1))
 	assert.Equal(t, 2, refs("ns1", "s1"))
 
 	manager.UnregisterPod(podWithSecrets("ns1", "name1", s1))
@@ -522,8 +523,8 @@ func TestCacheRefcounts(t *testing.T) {
 			{envVarNames: []string{"s3"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s1))
-	manager.RegisterPod(podWithSecrets("ns1", "name2", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name2", s1))
 	s2 := secretsToAttach{
 		imagePullSecretNames: []string{"s2"},
 		containerEnvSecrets: []envSecrets{
@@ -531,9 +532,9 @@ func TestCacheRefcounts(t *testing.T) {
 			{envVarNames: []string{"s5"}, envFromNames: []string{"s50"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name2", s2))
-	manager.RegisterPod(podWithSecrets("ns1", "name3", s2))
-	manager.RegisterPod(podWithSecrets("ns1", "name4", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name2", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name3", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name4", s2))
 	manager.UnregisterPod(podWithSecrets("ns1", "name3", s2))
 	s3 := secretsToAttach{
 		imagePullSecretNames: []string{"s1"},
@@ -542,8 +543,8 @@ func TestCacheRefcounts(t *testing.T) {
 			{envVarNames: []string{"s5"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name5", s3))
-	manager.RegisterPod(podWithSecrets("ns1", "name6", s3))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name5", s3))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name6", s3))
 	s4 := secretsToAttach{
 		imagePullSecretNames: []string{"s3"},
 		containerEnvSecrets: []envSecrets{
@@ -551,12 +552,12 @@ func TestCacheRefcounts(t *testing.T) {
 			{envFromNames: []string{"s60"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name7", s4))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name7", s4))
 	manager.UnregisterPod(podWithSecrets("ns1", "name7", s4))
 
 	// Also check the Add + Update + Remove scenario.
-	manager.RegisterPod(podWithSecrets("ns1", "other-name", s1))
-	manager.RegisterPod(podWithSecrets("ns1", "other-name", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "other-name", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "other-name", s2))
 	manager.UnregisterPod(podWithSecrets("ns1", "other-name", s2))
 
 	s5 := secretsToAttach{
@@ -566,8 +567,8 @@ func TestCacheRefcounts(t *testing.T) {
 		},
 	}
 	// Check the no-op update scenario
-	manager.RegisterPod(podWithSecrets("ns1", "noop-pod", s5))
-	manager.RegisterPod(podWithSecrets("ns1", "noop-pod", s5))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "noop-pod", s5))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "noop-pod", s5))
 
 	// Now we have: 3 pods with s1, 2 pods with s2 and 2 pods with s3, 0 pods with s4.
 	refs := func(ns, name string) int {
@@ -609,12 +610,12 @@ func TestCacheRefcounts(t *testing.T) {
 	assert.Equal(t, 0, refs("nsinterleaved", "secret2"))
 
 	// add first pod that references secret1 only
-	manager.RegisterPod(podWithSecretsAndUID("nsinterleaved", "pod", "poduid1", secret1))
+	manager.RegisterPod(tCtx, podWithSecretsAndUID("nsinterleaved", "pod", "poduid1", secret1))
 	assert.Equal(t, 1, refs("nsinterleaved", "secret1"))
 	assert.Equal(t, 0, refs("nsinterleaved", "secret2"))
 
 	// add second pod that references secret2 only, retain references to secret1
-	manager.RegisterPod(podWithSecretsAndUID("nsinterleaved", "pod", "poduid2", secret2))
+	manager.RegisterPod(tCtx, podWithSecretsAndUID("nsinterleaved", "pod", "poduid2", secret2))
 	assert.Equal(t, 1, refs("nsinterleaved", "secret1"))
 	assert.Equal(t, 1, refs("nsinterleaved", "secret2"))
 
@@ -644,7 +645,7 @@ func TestCacheBasedSecretManager(t *testing.T) {
 			{envFromNames: []string{"s20"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s1))
 	// Update the pod with a different secrets.
 	s2 := secretsToAttach{
 		imagePullSecretNames: []string{"s1"},
@@ -654,9 +655,9 @@ func TestCacheBasedSecretManager(t *testing.T) {
 			{envFromNames: []string{"s40"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s2))
 	// Create another pod, but with same secrets in different namespace.
-	manager.RegisterPod(podWithSecrets("ns2", "name2", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns2", "name2", s2))
 	// Create and delete a pod with some other secrets.
 	s3 := secretsToAttach{
 		imagePullSecretNames: []string{"s5"},
@@ -665,7 +666,7 @@ func TestCacheBasedSecretManager(t *testing.T) {
 			{envFromNames: []string{"s60"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns3", "name", s3))
+	manager.RegisterPod(tCtx, podWithSecrets("ns3", "name", s3))
 	manager.UnregisterPod(podWithSecrets("ns3", "name", s3))
 
 	// We should have only: s1, s3 and s4 secrets in namespaces: ns1 and ns2.

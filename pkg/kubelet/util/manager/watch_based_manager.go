@@ -109,7 +109,7 @@ func (i *objectCacheItem) stopIfIdle(now time.Time, maxIdleTime time.Duration) b
 	return false
 }
 
-func (i *objectCacheItem) restartReflectorIfNeeded() {
+func (i *objectCacheItem) restartReflectorIfNeeded(ctx context.Context) {
 	i.lock.Lock()
 	defer i.lock.Unlock()
 	if i.immutable || !i.stopped {
@@ -117,14 +117,16 @@ func (i *objectCacheItem) restartReflectorIfNeeded() {
 	}
 	i.stopCh = make(chan struct{})
 	i.stopped = false
-	go i.startReflector()
+	go i.startReflector(ctx)
 }
 
-func (i *objectCacheItem) startReflector() {
+func (i *objectCacheItem) startReflector(ctx context.Context) {
 	i.waitGroup.Wait()
 	i.waitGroup.Add(1)
 	defer i.waitGroup.Done()
-	i.reflector.RunWithContext(wait.ContextForChannel(i.stopCh)) // TODO: use a real context with logger
+	logger := klog.FromContext(ctx)
+	newCtx := klog.NewContext(wait.ContextForChannel(i.stopCh), logger)
+	i.reflector.RunWithContext(newCtx)
 }
 
 // cacheStore is in order to rewrite Replace function to mark initialized flag
@@ -180,6 +182,7 @@ const minIdleTime = 1 * time.Minute
 
 // NewObjectCache returns a new watch-based instance of Store interface.
 func NewObjectCache(
+	logger klog.Logger,
 	listObject listObjectFunc,
 	watchObject watchObjectFunc,
 	newObject newObjectFunc,
@@ -195,8 +198,7 @@ func NewObjectCache(
 	}
 
 	store := &objectCache{
-		// TODO: NewObjectCache should be passed a context, not a stop channel, and let the caller choose the name.
-		logger:                                   klog.LoggerWithName(klog.TODO(), "objectCache"),
+		logger:                                   klog.LoggerWithName(logger, "objectCache"),
 		listObject:                               listObject,
 		watchObject:                              watchObject,
 		newObject:                                newObject,
@@ -223,7 +225,7 @@ func (c *objectCache) newStore() *cacheStore {
 	return &cacheStore{store, sync.Mutex{}, false}
 }
 
-func (c *objectCache) newReflectorLocked(namespace, name string) *objectCacheItem {
+func (c *objectCache) newReflectorLocked(ctx context.Context, namespace, name string) *objectCacheItem {
 	fieldSelector := fields.Set{"metadata.name": name}.AsSelector().String()
 	listFunc := func(options metav1.ListOptions) (runtime.Object, error) {
 		options.FieldSelector = fieldSelector
@@ -256,12 +258,12 @@ func (c *objectCache) newReflectorLocked(namespace, name string) *objectCacheIte
 
 	// Don't start reflector if Kubelet is already shutting down.
 	if !c.stopped {
-		go item.startReflector()
+		go item.startReflector(ctx)
 	}
 	return item
 }
 
-func (c *objectCache) AddReference(namespace, name string, referencedFrom types.UID) {
+func (c *objectCache) AddReference(ctx context.Context, namespace, name string, referencedFrom types.UID) {
 	key := objectKey{namespace: namespace, name: name}
 
 	// AddReference is called from RegisterPod thus it needs to be efficient.
@@ -273,7 +275,7 @@ func (c *objectCache) AddReference(namespace, name string, referencedFrom types.
 	defer c.lock.Unlock()
 	item, exists := c.items[key]
 	if !exists {
-		item = c.newReflectorLocked(namespace, name)
+		item = c.newReflectorLocked(ctx, namespace, name)
 		c.items[key] = item
 	}
 	item.refMap[referencedFrom]++
@@ -312,7 +314,7 @@ func (c *objectCache) isStopped() bool {
 	return c.stopped
 }
 
-func (c *objectCache) Get(namespace, name string) (runtime.Object, error) {
+func (c *objectCache) Get(ctx context.Context, namespace, name string) (runtime.Object, error) {
 	key := objectKey{namespace: namespace, name: name}
 
 	c.lock.RLock()
@@ -328,7 +330,7 @@ func (c *objectCache) Get(namespace, name string) (runtime.Object, error) {
 
 	// Don't restart reflector if Kubelet is already shutting down.
 	if !c.isStopped() {
-		item.restartReflectorIfNeeded()
+		item.restartReflectorIfNeeded(ctx)
 	}
 	if err := wait.PollImmediate(10*time.Millisecond, time.Second, item.hasSynced); err != nil {
 		return nil, fmt.Errorf("failed to sync %s cache: %v", c.groupResource.String(), err)
@@ -354,10 +356,7 @@ func (c *objectCache) Get(namespace, name string) (runtime.Object, error) {
 		if c.isImmutable(object) {
 			item.setImmutable()
 			if item.stop() {
-				// TODO: it needs to be replaced by a proper context in the future
-				ctx := context.TODO()
-				logger := klog.FromContext(ctx)
-				logger.V(4).Info("Stopped watching for changes - object is immutable", "obj", klog.KRef(namespace, name))
+				c.logger.V(4).Info("Stopped watching for changes - object is immutable", "obj", klog.KRef(namespace, name))
 			}
 		}
 		return object, nil
@@ -366,15 +365,12 @@ func (c *objectCache) Get(namespace, name string) (runtime.Object, error) {
 }
 
 func (c *objectCache) startRecycleIdleWatch() {
-	// TODO: it needs to be replaced by a proper context in the future
-	ctx := context.TODO()
-	logger := klog.FromContext(ctx)
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	for key, item := range c.items {
 		if item.stopIfIdle(c.clock.Now(), c.maxIdleTime) {
-			logger.V(4).Info("Not acquired for long time, Stopped watching for changes", "objectKey", key, "maxIdleTime", c.maxIdleTime)
+			c.logger.V(4).Info("Not acquired for long time, Stopped watching for changes", "objectKey", key, "maxIdleTime", c.maxIdleTime)
 		}
 	}
 }
@@ -398,6 +394,7 @@ func (c *objectCache) shutdownWhenStopped(stopCh <-chan struct{}) {
 //     referenced objects that aren't referenced from other registered pods
 //   - every GetObject() returns a value from local cache propagated via watches
 func NewWatchBasedManager(
+	logger klog.Logger,
 	listObject listObjectFunc,
 	watchObject watchObjectFunc,
 	newObject newObjectFunc,
@@ -413,7 +410,6 @@ func NewWatchBasedManager(
 	// We currently set it to 5 times.
 	maxIdleTime := resyncInterval * 5
 
-	// TODO: pass a context from the higher level.
-	objectStore := NewObjectCache(listObject, watchObject, newObject, isImmutable, listWatcherWithWatchListSemanticsWrapper, groupResource, clock.RealClock{}, maxIdleTime, wait.NeverStop)
+	objectStore := NewObjectCache(logger, listObject, watchObject, newObject, isImmutable, listWatcherWithWatchListSemanticsWrapper, groupResource, clock.RealClock{}, maxIdleTime, wait.NeverStop)
 	return NewCacheBasedManager(objectStore, getReferencedObjects)
 }

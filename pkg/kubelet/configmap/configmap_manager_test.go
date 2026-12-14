@@ -36,7 +36,8 @@ import (
 )
 
 func checkObject(t *testing.T, store manager.Store, ns, name string, shouldExist bool) {
-	_, err := store.Get(ns, name)
+	tCtx := ktesting.Init(t)
+	_, err := store.Get(tCtx, ns, name)
 	if shouldExist && err != nil {
 		t.Errorf("unexpected actions: %#v", err)
 	}
@@ -130,8 +131,8 @@ func TestCacheBasedConfigMapManager(t *testing.T) {
 		},
 		volumes: []string{"s2"},
 	}
-	manager.RegisterPod(podWithConfigMaps("ns1", "name1", s1))
-	manager.RegisterPod(podWithConfigMaps("ns2", "name2", s1))
+	manager.RegisterPod(tCtx, podWithConfigMaps("ns1", "name1", s1))
+	manager.RegisterPod(tCtx, podWithConfigMaps("ns2", "name2", s1))
 	// Update the pod with a different configMaps.
 	s2 := configMapsToAttach{
 		containerEnvConfigMaps: []envConfigMaps{
@@ -141,7 +142,7 @@ func TestCacheBasedConfigMapManager(t *testing.T) {
 		},
 	}
 	// Create another pod, but with same configMaps in different namespace.
-	manager.RegisterPod(podWithConfigMaps("ns2", "name2", s2))
+	manager.RegisterPod(tCtx, podWithConfigMaps("ns2", "name2", s2))
 	// Create and delete a pod with some other configMaps.
 	s3 := configMapsToAttach{
 		containerEnvConfigMaps: []envConfigMaps{
@@ -149,7 +150,7 @@ func TestCacheBasedConfigMapManager(t *testing.T) {
 			{envFromNames: []string{"s60"}},
 		},
 	}
-	manager.RegisterPod(podWithConfigMaps("ns3", "name", s3))
+	manager.RegisterPod(tCtx, podWithConfigMaps("ns3", "name", s3))
 	manager.UnregisterPod(podWithConfigMaps("ns3", "name", s3))
 
 	existingMaps := map[string][]string{

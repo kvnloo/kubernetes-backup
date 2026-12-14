@@ -17,6 +17,8 @@ limitations under the License.
 package manager
 
 import (
+	"context"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -27,7 +29,7 @@ import (
 // extracting those from that cache if needed.
 type Manager interface {
 	// Get object by its namespace and name.
-	GetObject(namespace, name string) (runtime.Object, error)
+	GetObject(ctx context.Context, namespace, name string) (runtime.Object, error)
 
 	// WARNING: Register/UnregisterPod functions should be efficient,
 	// i.e. should not block on network operations.
@@ -35,7 +37,7 @@ type Manager interface {
 	// RegisterPod registers all objects referenced from a given pod.
 	//
 	// NOTE: All implementations of RegisterPod should be idempotent.
-	RegisterPod(pod *v1.Pod)
+	RegisterPod(ctx context.Context, pod *v1.Pod)
 
 	// UnregisterPod unregisters objects referenced from a given pod that are not
 	// used by any other registered pod.
@@ -50,12 +52,12 @@ type Store interface {
 	// AddReference adds a reference from referencedFrom to the object to the store.
 	// Note that multiple additions to the store has to be allowed
 	// in the implementations and effectively treated as refcounted.
-	AddReference(namespace, name string, referencedFrom types.UID)
+	AddReference(ctx context.Context, namespace, name string, referencedFrom types.UID)
 	// DeleteReference deletes a reference from referencedFrom to the object from the store.
 	// Note that object should be deleted only when there was a
 	// corresponding Delete call for each of Add calls (effectively
 	// when refcount of every referenceFrom was reduced to zero).
 	DeleteReference(namespace, name string, referencedFrom types.UID)
 	// Get an object from a store.
-	Get(namespace, name string) (runtime.Object, error)
+	Get(ctx context.Context, namespace, name string) (runtime.Object, error)
 }

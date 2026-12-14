@@ -93,7 +93,7 @@ func isObjectOlder(newObject, oldObject runtime.Object) bool {
 	return newVersion < oldVersion
 }
 
-func (s *objectStore) AddReference(namespace, name string, _ types.UID) {
+func (s *objectStore) AddReference(ctx context.Context, namespace, name string, _ types.UID) {
 	key := objectKey{namespace: namespace, name: name}
 
 	// AddReference is called from RegisterPod, thus it needs to be efficient.
@@ -155,7 +155,7 @@ func (s *objectStore) isObjectFresh(data *objectData) bool {
 	return s.clock.Now().Before(data.lastUpdateTime.Add(objectTTL))
 }
 
-func (s *objectStore) Get(namespace, name string) (runtime.Object, error) {
+func (s *objectStore) Get(ctx context.Context, namespace, name string) (runtime.Object, error) {
 	key := objectKey{namespace: namespace, name: name}
 
 	data := func() *objectData {
@@ -217,11 +217,11 @@ type cacheBasedManager struct {
 	registeredPods map[objectKey]*v1.Pod
 }
 
-func (c *cacheBasedManager) GetObject(namespace, name string) (runtime.Object, error) {
-	return c.objectStore.Get(namespace, name)
+func (c *cacheBasedManager) GetObject(ctx context.Context, namespace, name string) (runtime.Object, error) {
+	return c.objectStore.Get(ctx, namespace, name)
 }
 
-func (c *cacheBasedManager) RegisterPod(pod *v1.Pod) {
+func (c *cacheBasedManager) RegisterPod(ctx context.Context, pod *v1.Pod) {
 	names := c.getReferencedObjects(pod)
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -233,14 +233,14 @@ func (c *cacheBasedManager) RegisterPod(pod *v1.Pod) {
 	// only invoke AddReference the first time RegisterPod is called for a pod.
 	if prev == nil {
 		for name := range names {
-			c.objectStore.AddReference(pod.Namespace, name, pod.UID)
+			c.objectStore.AddReference(ctx, pod.Namespace, name, pod.UID)
 		}
 	} else {
 		prevNames := c.getReferencedObjects(prev)
 		// Add new references
 		for name := range names {
 			if !prevNames.Has(name) {
-				c.objectStore.AddReference(pod.Namespace, name, pod.UID)
+				c.objectStore.AddReference(ctx, pod.Namespace, name, pod.UID)
 			}
 		}
 		// Remove dropped references

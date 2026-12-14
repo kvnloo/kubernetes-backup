@@ -36,7 +36,8 @@ import (
 )
 
 func checkObject(t *testing.T, store manager.Store, ns, name string, shouldExist bool) {
-	_, err := store.Get(ns, name)
+	tCtx := ktesting.Init(t)
+	_, err := store.Get(tCtx, ns, name)
 	if shouldExist && err != nil {
 		t.Errorf("unexpected actions: %#v", err)
 	}
@@ -124,7 +125,7 @@ func TestCacheBasedSecretManager(t *testing.T) {
 			{envFromNames: []string{"s20"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s1))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s1))
 	// Update the pod with a different secrets.
 	s2 := secretsToAttach{
 		imagePullSecretNames: []string{"s1"},
@@ -134,9 +135,9 @@ func TestCacheBasedSecretManager(t *testing.T) {
 			{envFromNames: []string{"s40"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns1", "name1", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns1", "name1", s2))
 	// Create another pod, but with same secrets in different namespace.
-	manager.RegisterPod(podWithSecrets("ns2", "name2", s2))
+	manager.RegisterPod(tCtx, podWithSecrets("ns2", "name2", s2))
 	// Create and delete a pod with some other secrets.
 	s3 := secretsToAttach{
 		imagePullSecretNames: []string{"s5"},
@@ -145,7 +146,7 @@ func TestCacheBasedSecretManager(t *testing.T) {
 			{envFromNames: []string{"s60"}},
 		},
 	}
-	manager.RegisterPod(podWithSecrets("ns3", "name", s3))
+	manager.RegisterPod(tCtx, podWithSecrets("ns3", "name", s3))
 	manager.UnregisterPod(podWithSecrets("ns3", "name", s3))
 
 	// We should have only: s1, s3 and s4 secrets in namespaces: ns1 and ns2.

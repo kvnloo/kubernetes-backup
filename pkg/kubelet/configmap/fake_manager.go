@@ -36,7 +36,7 @@ func (s *fakeManager) GetConfigMap(ctx context.Context, namespace, name string) 
 	return nil, nil
 }
 
-func (s *fakeManager) RegisterPod(pod *v1.Pod) {
+func (s *fakeManager) RegisterPod(ctx context.Context, pod *v1.Pod) {
 }
 
 func (s *fakeManager) UnregisterPod(pod *v1.Pod) {
