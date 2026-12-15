@@ -18,6 +18,7 @@ package restclient
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"math"
 	"net/url"
@@ -219,6 +220,15 @@ var (
 		},
 		[]string{"result"},
 	)
+
+	tlsConnectionStateCounter = k8smetrics.NewCounterVec(
+		&k8smetrics.CounterOpts{
+			Name:           "rest_client_transport_tls_connection_state_total",
+			StabilityLevel: k8smetrics.ALPHA,
+			Help:           "Number of TLS connections with various TLS security configurations.",
+		},
+		[]string{"tls_version", "curve_id", "cipher_suite"},
+	)
 )
 
 // init installs the adapter pointers (RequestLatency,
@@ -244,6 +254,7 @@ func init() {
 		TransportCAReloads:           &transportCAReloadsAdapter{m: transportCAReloads},
 		TransportCertRotationGCCalls: &transportCertRotationGCCallsAdapter{m: transportCertRotationGCCalls},
 		TransportCacheGCCalls:        &transportCacheGCCallsAdapter{m: transportCacheGCCalls},
+		TLSConnectionStateCounter:    &tlsConnectionStateCounterAdapter{m: tlsConnectionStateCounter},
 		RegisterFn: func() {
 			legacyregistry.MustRegister(requestLatency)
 			legacyregistry.MustRegister(resolverLatency)
@@ -260,6 +271,7 @@ func init() {
 			legacyregistry.MustRegister(transportCAReloads)
 			legacyregistry.MustRegister(transportCertRotationGCCalls)
 			legacyregistry.MustRegister(transportCacheGCCalls)
+			legacyregistry.MustRegister(tlsConnectionStateCounter)
 		},
 	})
 }
@@ -388,4 +400,13 @@ type transportCacheGCCallsAdapter struct {
 func (t *transportCacheGCCallsAdapter) Increment(result string) {
 	metrics.EnsureRegistered()
 	t.m.WithLabelValues(result).Inc()
+}
+
+type tlsConnectionStateCounterAdapter struct {
+	m *k8smetrics.CounterVec
+}
+
+func (t *tlsConnectionStateCounterAdapter) Increment(cs tls.ConnectionState) {
+	metrics.EnsureRegistered()
+	t.m.WithLabelValues(tls.VersionName(cs.Version), cs.CurveID.String(), tls.CipherSuiteName(cs.CipherSuite)).Inc()
 }

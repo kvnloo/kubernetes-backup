@@ -24,10 +24,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 
 	clientgofeaturegate "k8s.io/client-go/features"
 	clientfeaturestesting "k8s.io/client-go/features/testing"
+	"k8s.io/client-go/tools/metrics"
 )
 
 const (
@@ -617,6 +619,87 @@ func TestRootCertPoolEmptyData(t *testing.T) {
 				if !pool.Equal(emptyPool) {
 					t.Fatalf("Expected the returned pool to be completely empty")
 				}
+			}
+		})
+	}
+}
+
+type testTLSConnectionStateMetric struct {
+	mu    sync.Mutex
+	calls []tls.ConnectionState
+}
+
+func (m *testTLSConnectionStateMetric) Increment(cs tls.ConnectionState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, cs)
+}
+
+func (m *testTLSConnectionStateMetric) snapshot() []tls.ConnectionState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]tls.ConnectionState(nil), m.calls...)
+}
+
+func TestTLSConnectionStateMetricEmitted(t *testing.T) {
+	certPEM, keyPEM, caPEM := generateServerCertAndCA(t)
+	server := newTestServer(t, certPEM, keyPEM)
+	server.StartTLS()
+	defer server.Close()
+
+	testCases := []struct {
+		name   string
+		config *Config
+	}{
+		{
+			name:   "verified CA",
+			config: &Config{TLS: TLSConfig{CAData: caPEM}},
+		},
+		{
+			name:   "insecure skip verify",
+			config: &Config{TLS: TLSConfig{Insecure: true}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &testTLSConnectionStateMetric{}
+			origMetric := metrics.TLSConnectionStateCounter
+			metrics.TLSConnectionStateCounter = recorder
+			t.Cleanup(func() { metrics.TLSConnectionStateCounter = origMetric })
+
+			tlsCfg, err := TLSConfigFor(tc.config)
+			if err != nil {
+				t.Fatalf("TLSConfigFor() error = %v", err)
+			}
+
+			tr := &http.Transport{TLSClientConfig: tlsCfg}
+			defer tr.CloseIdleConnections()
+			client := &http.Client{Transport: tr}
+
+			resp, err := client.Get(server.URL)
+			if err != nil {
+				t.Fatalf("GET %s error = %v", server.URL, err)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatalf("closing response body: %v", err)
+			}
+			if resp.TLS == nil {
+				t.Fatal("expected non-nil TLS connection state on response")
+			}
+
+			calls := recorder.snapshot()
+			if len(calls) != 1 {
+				t.Fatalf("got %d metric calls, want 1", len(calls))
+			}
+			got := calls[0]
+			if got.Version == 0 || got.CurveID == 0 || got.CipherSuite == 0 {
+				t.Errorf("expected populated TLS connection state, got version=%#x curve=%v cipher=%#x", got.Version, got.CurveID, got.CipherSuite)
+			}
+			if got.Version != resp.TLS.Version || got.CurveID != resp.TLS.CurveID || got.CipherSuite != resp.TLS.CipherSuite {
+				t.Errorf("recorded state (version=%#x, curve=%v, cipher=%#x) != negotiated (version=%#x, curve=%v, cipher=%#x)",
+					got.Version, got.CurveID, got.CipherSuite,
+					resp.TLS.Version, resp.TLS.CurveID, resp.TLS.CipherSuite)
 			}
 		})
 	}

@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -151,6 +152,15 @@ var (
 			Help:           "Number of requests dropped with 'TLS handshake error from' error",
 			StabilityLevel: compbasemetrics.ALPHA,
 		},
+	)
+	TLSConnectionStateCounter = compbasemetrics.NewCounterVec(
+		&compbasemetrics.CounterOpts{
+			Subsystem:      APIServerComponent,
+			Name:           "tls_connection_state_total",
+			Help:           "Number of TLS connections with various TLS security configurations.",
+			StabilityLevel: compbasemetrics.ALPHA,
+		},
+		[]string{"tls_version", "curve_id", "cipher_suite"},
 	)
 	WatchEvents = compbasemetrics.NewCounterVec(
 		&compbasemetrics.CounterOpts{
@@ -292,6 +302,7 @@ var (
 		fieldValidationRequestLatencies,
 		responseSizes,
 		TLSHandshakeErrors,
+		TLSConnectionStateCounter,
 		WatchEvents,
 		WatchEventsSizes,
 		currentInflightRequests,
@@ -562,6 +573,11 @@ func RecordLongRunning(req *http.Request, requestInfo *request.RequestInfo, comp
 // RecordWatchListLatency simply records response latency for watch list requests.
 func RecordWatchListLatency(ctx context.Context, gvr schema.GroupVersionResource, metricsScope string, elapsed time.Duration) {
 	watchListLatencies.WithContext(ctx).WithLabelValues(gvr.Group, gvr.Version, gvr.Resource, metricsScope).Observe(elapsed.Seconds())
+}
+
+// RecordTLSConnectionState record various security values from the tls.ConnectionState.
+func RecordTLSConnectionState(cs tls.ConnectionState) {
+	TLSConnectionStateCounter.WithLabelValues(tls.VersionName(cs.Version), cs.CurveID.String(), tls.CipherSuiteName(cs.CipherSuite)).Inc()
 }
 
 // MonitorRequest handles standard transformations for client and the reported verb and then invokes Monitor to record

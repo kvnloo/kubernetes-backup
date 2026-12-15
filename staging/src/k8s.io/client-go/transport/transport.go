@@ -96,6 +96,12 @@ func TLSConfigFor(c *Config) (*tls.Config, error) {
 		InsecureSkipVerify: c.TLS.Insecure,
 		ServerName:         c.TLS.ServerName,
 		NextProtos:         c.TLS.NextProtos,
+
+		// Capture metrics on the negotiated connection.
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			metrics.TLSConnectionStateCounter.Increment(cs)
+			return nil
+		},
 	}
 
 	if c.HasCA() {

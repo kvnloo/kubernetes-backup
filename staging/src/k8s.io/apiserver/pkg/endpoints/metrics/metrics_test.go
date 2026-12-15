@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/url"
 	"strings"
@@ -523,6 +524,73 @@ func TestCleanListScope(t *testing.T) {
 			actualScope := CleanListScope(scenario.ctx, scenario.opts)
 			if actualScope != scenario.expectedScope {
 				t.Errorf("unexpected scope = %s, expected = %s", actualScope, scenario.expectedScope)
+			}
+		})
+	}
+}
+
+func TestRecordTLSConnectionState(t *testing.T) {
+	testedMetrics := []string{
+		"apiserver_tls_connection_state_total",
+	}
+
+	testCases := []struct {
+		desc  string
+		state tls.ConnectionState
+		want  string
+	}{
+		{
+			desc: "TLS 1.3 with X25519MLKEM768",
+			state: tls.ConnectionState{
+				Version:     tls.VersionTLS13,
+				CurveID:     tls.X25519MLKEM768,
+				CipherSuite: tls.TLS_AES_128_GCM_SHA256,
+			},
+			want: `
+				# HELP apiserver_tls_connection_state_total [ALPHA] Number of TLS connections with various TLS security configurations.
+				# TYPE apiserver_tls_connection_state_total counter
+				apiserver_tls_connection_state_total{cipher_suite="TLS_AES_128_GCM_SHA256",curve_id="X25519MLKEM768",tls_version="TLS 1.3"} 1
+			`,
+		},
+		{
+			desc: "TLS 1.2 with CurveP256",
+			state: tls.ConnectionState{
+				Version:     tls.VersionTLS12,
+				CurveID:     tls.CurveP256,
+				CipherSuite: tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			},
+			want: `
+				# HELP apiserver_tls_connection_state_total [ALPHA] Number of TLS connections with various TLS security configurations.
+				# TYPE apiserver_tls_connection_state_total counter
+				apiserver_tls_connection_state_total{cipher_suite="TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",curve_id="CurveP256",tls_version="TLS 1.2"} 1
+			`,
+		},
+		{
+			desc: "TLS 1.2 without curve",
+			state: tls.ConnectionState{
+				Version:     tls.VersionTLS12,
+				CipherSuite: tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+			},
+			want: `
+				# HELP apiserver_tls_connection_state_total [ALPHA] Number of TLS connections with various TLS security configurations.
+				# TYPE apiserver_tls_connection_state_total counter
+				apiserver_tls_connection_state_total{cipher_suite="TLS_RSA_WITH_AES_128_GCM_SHA256",curve_id="CurveID(0)",tls_version="TLS 1.2"} 1
+			`,
+		},
+	}
+
+	// The prometheus gatherer is global, so reset before and after each case and do not run in parallel.
+	Register()
+	TLSConnectionStateCounter.Reset()
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			defer TLSConnectionStateCounter.Reset()
+
+			RecordTLSConnectionState(test.state)
+
+			if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(test.want), testedMetrics...); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
