@@ -208,9 +208,11 @@ func hcsStatsToNetworkStats(timestamp time.Time, hcsStats *hnslib.HNSEndpointSta
 
 func hcsStatToInterfaceStat(hcsStats *hnslib.HNSEndpointStats, endpointName string) statsapi.InterfaceStats {
 	iStat := statsapi.InterfaceStats{
-		Name:    endpointName,
-		RxBytes: &hcsStats.BytesReceived,
-		TxBytes: &hcsStats.BytesSent,
+		Name:      endpointName,
+		RxBytes:   &hcsStats.BytesReceived,
+		RxDropped: &hcsStats.DroppedPacketsIncoming,
+		TxBytes:   &hcsStats.BytesSent,
+		TxDropped: &hcsStats.DroppedPacketsOutgoing,
 	}
 	return iStat
 }
@@ -270,10 +272,15 @@ func addCRIPodNetworkStats(ps *statsapi.PodStats, criPodStat *runtimeapi.PodSand
 }
 
 func criInterfaceToWinSummary(criIface *runtimeapi.WindowsNetworkInterfaceUsage) statsapi.InterfaceStats {
+	if criIface == nil {
+		return statsapi.InterfaceStats{}
+	}
 	return statsapi.InterfaceStats{
-		Name:    criIface.Name,
-		RxBytes: valueOfUInt64Value(criIface.RxBytes),
-		TxBytes: valueOfUInt64Value(criIface.TxBytes),
+		Name:      criIface.Name,
+		RxBytes:   valueOfUInt64Value(criIface.RxBytes),
+		RxDropped: valueOfUInt64Value(criIface.RxPacketsDropped),
+		TxBytes:   valueOfUInt64Value(criIface.TxBytes),
+		TxDropped: valueOfUInt64Value(criIface.TxPacketsDropped),
 	}
 }
 
