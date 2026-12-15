@@ -48,6 +48,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -58,8 +59,10 @@ import (
 	"k8s.io/utils/ptr"
 
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2eevents "k8s.io/kubernetes/test/e2e/framework/events"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 
@@ -375,6 +378,15 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), feature.Dynami
 			ginkgo.By("check that the second pod does not start and the claim is not reused")
 			gomega.Consistently(ctx, e2epod.Get(f.ClientSet, secondPod)).WithTimeout(podInPendingStateTimeout).Should(e2epod.BeInPhase(v1.PodPending))
 			gomega.Expect(prepareCalls()).To(gomega.Equal(preparesBefore), "kubelet must not call NodePrepareResources while the old entry exists")
+
+			// Pending alone could have other causes, so also wait for the kubelet's rejection event.
+			expectedEvent := fields.Set{
+				"involvedObject.kind":      "Pod",
+				"involvedObject.name":      secondPod.Name,
+				"involvedObject.namespace": secondPod.Namespace,
+				"reason":                   events.FailedPrepareDynamicResources,
+			}.AsSelector().String()
+			framework.ExpectNoError(e2eevents.WaitTimeoutForEvent(ctx, f.ClientSet, secondPod.Namespace, expectedEvent, "was allocated again", retryTestTimeout))
 
 			ginkgo.By("delete the first pod, which releases the old entry")
 			framework.ExpectNoError(e2epod.DeletePodWithWait(ctx, f.ClientSet, firstPod))
