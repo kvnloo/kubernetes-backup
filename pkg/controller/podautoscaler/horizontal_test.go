@@ -7181,3 +7181,64 @@ func TestDeleteHPAClearsConsistencyStore(t *testing.T) {
 		})
 	}
 }
+
+// A recreated HPA with the same namespace and name must not inherit the stored
+// recommendations of the deleted HPA, even when the controller never saw the delete.
+func TestRecreatedHPADoesNotInheritHistory(t *testing.T) {
+	fixture := horizontalScenario{
+		minReplicas:         1,
+		maxReplicas:         5,
+		specReplicas:        4,
+		statusReplicas:      4,
+		CPUTarget:           100,
+		reportedLevels:      []uint64{10, 10, 10},
+		reportedCPURequests: []resource.Quantity{resource.MustParse("0.1"), resource.MustParse("0.1"), resource.MustParse("0.1")},
+		resource:            &fakeResource{name: "test-rc", apiVersion: "v1", kind: "ReplicationController"},
+		// The deleted HPA recommended 10 replicas a minute ago.
+		recommendations: []timestampedRecommendation{{10, time.Now().Add(-1 * time.Minute)}},
+	}
+
+	logger, _ := ktesting.NewTestContext(t)
+	fakeWatch := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
+	testClient := &fake.Clientset{}
+	testClient.AddWatchReactor("*", core.DefaultWatchReactor(fakeWatch, nil))
+
+	oldHPA := buildHPA(t, &fixture)
+	oldHPA.UID = "old-uid"
+
+	AddListHPAReactor(testClient, oldHPA)
+	AddListPodsReactor(testClient, &fixture)
+	AddUpdateAutoscalingReactor(testClient)
+
+	fakeScaleClient := &scalefake.FakeScaleClient{}
+	AddGetScaleReactor(fakeScaleClient, "replicationcontrollers", &fixture)
+	AddUpdateScaleReactor(fakeScaleClient, "replicationcontrollers")
+
+	fakeMetricsClient := &metricsfake.Clientset{}
+	AddListPodMetricsReactor(fakeMetricsClient, &fixture)
+
+	eventClient := &fake.Clientset{}
+	AddCreateEventReactor(eventClient)
+
+	setup := newHorizontalSetup(t, &fixture, testClient, eventClient, fakeMetricsClient, nil, nil, fakeScaleClient)
+
+	key := fmt.Sprintf("%s/%s", oldHPA.Namespace, oldHPA.Name)
+	hpaKey := selectors.Key{Name: oldHPA.Name, Namespace: oldHPA.Namespace}
+	setup.controller.selectorTracker.PutIfAbsent(oldHPA.Namespace, hpaKey, labels.Nothing())
+
+	// The old HPA uses its own history.
+	require.NoError(t, setup.controller.reconcileAutoscaler(setup.ctx, oldHPA, key))
+	setup.scaleClient.ClearActions()
+
+	// The HPA is deleted and created again between two syncs, so the controller only sees the new object.
+	newHPA := buildHPA(t, &fixture)
+	newHPA.UID = "new-uid"
+	require.NoError(t, setup.controller.reconcileAutoscaler(setup.ctx, newHPA, key))
+
+	for _, action := range setup.scaleClient.Actions() {
+		if action.GetVerb() == "update" {
+			scale := action.(core.UpdateAction).GetObject().(*autoscalingv1.Scale)
+			t.Errorf("recreated HPA scaled %d -> %d at 10%% CPU, from the deleted HPA's recommendations", fixture.specReplicas, scale.Spec.Replicas)
+		}
+	}
+}
