@@ -2077,6 +2077,18 @@
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
+- name: tls_connection_state_total
+  subsystem: apiserver
+  help: Number of TLS connections with various TLS security configurations.
+  type: Counter
+  stabilityLevel: ALPHA
+  labels:
+  - cipher_suite
+  - curve_id
+  - tls_version
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
 - name: tls_handshake_errors_total
   subsystem: apiserver
   help: Number of requests dropped with 'TLS handshake error from' error
@@ -6469,6 +6481,27 @@
   stabilityLevel: ALPHA
   labels:
   - result
+  componentEndpoints:
+  - component: cloud-controller-manager
+    endpoint: /metrics
+  - component: kube-apiserver
+    endpoint: /metrics
+  - component: kube-controller-manager
+    endpoint: /metrics
+  - component: kube-proxy
+    endpoint: /metrics
+  - component: kube-scheduler
+    endpoint: /metrics
+  - component: kubelet
+    endpoint: /metrics
+- name: rest_client_transport_tls_connection_state_total
+  help: Number of TLS connections with various TLS security configurations.
+  type: Counter
+  stabilityLevel: ALPHA
+  labels:
+  - cipher_suite
+  - curve_id
+  - tls_version
   componentEndpoints:
   - component: cloud-controller-manager
     endpoint: /metrics

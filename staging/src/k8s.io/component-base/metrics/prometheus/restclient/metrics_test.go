@@ -18,6 +18,7 @@ package restclient
 
 import (
 	"context"
+	"crypto/tls"
 	"strings"
 	"testing"
 	"time"
@@ -291,4 +292,50 @@ func TestTransportCleanupMetrics(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestTLSConnectionStateMetric(t *testing.T) {
+	tests := []struct {
+		description string
+		state       tls.ConnectionState
+		want        string
+	}{
+		{
+			description: "TLS 1.3 with X25519MLKEM768",
+			state: tls.ConnectionState{
+				Version:     tls.VersionTLS13,
+				CurveID:     tls.X25519MLKEM768,
+				CipherSuite: tls.TLS_AES_128_GCM_SHA256,
+			},
+			want: `
+				# HELP rest_client_transport_tls_connection_state_total [ALPHA] Number of TLS connections with various TLS security configurations.
+				# TYPE rest_client_transport_tls_connection_state_total counter
+				rest_client_transport_tls_connection_state_total{cipher_suite="TLS_AES_128_GCM_SHA256",curve_id="X25519MLKEM768",tls_version="TLS_1.3"} 1
+			`,
+		},
+		{
+			description: "TLS 1.2 with CurveP256",
+			state: tls.ConnectionState{
+				Version:     tls.VersionTLS12,
+				CurveID:     tls.CurveP256,
+				CipherSuite: tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			},
+			want: `
+				# HELP rest_client_transport_tls_connection_state_total [ALPHA] Number of TLS connections with various TLS security configurations.
+				# TYPE rest_client_transport_tls_connection_state_total counter
+				rest_client_transport_tls_connection_state_total{cipher_suite="TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",curve_id="CurveP256",tls_version="TLS_1.2"} 1
+			`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.description, func(t *testing.T) {
+			tlsConnectionStateCounter.Reset()
+			metrics.TLSConnectionStateCounter.Increment(test.state)
+
+			if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(test.want), "rest_client_transport_tls_connection_state_total"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

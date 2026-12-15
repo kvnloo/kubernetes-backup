@@ -20,6 +20,7 @@ package metrics
 
 import (
 	"context"
+	"crypto/tls"
 	"net/url"
 	"sync"
 	"time"
@@ -133,6 +134,12 @@ type TransportCacheGCCallsMetric interface {
 	Increment(result string)
 }
 
+// TLSConnectionStateMetric counts TLS connections partitioned by their
+// negotiated TLS security configuration.
+type TLSConnectionStateMetric interface {
+	Increment(cs tls.ConnectionState)
+}
+
 var (
 	// ClientCertExpiry is the expiry time of a client certificate
 	ClientCertExpiry ExpiryMetric = noopExpiry{}
@@ -173,6 +180,9 @@ var (
 	// TransportCacheGCCalls counts the number of times a GC cleanup attempts
 	// to delete a transport cache entry, partitioned by result: deleted, skipped.
 	TransportCacheGCCalls TransportCacheGCCallsMetric = noopTransportCacheGCCalls{}
+	// TLSConnectionStateCounter counts TLS connections partitioned by their
+	// negotiated TLS security configuration.
+	TLSConnectionStateCounter TLSConnectionStateMetric = noopTLSConnectionStateCounter{}
 )
 
 // RegisterOpts contains all the metrics to register. Metrics may be nil.
@@ -193,6 +203,7 @@ type RegisterOpts struct {
 	TransportCAReloads           TransportCAReloadsMetric
 	TransportCertRotationGCCalls TransportCertRotationGCCallsMetric
 	TransportCacheGCCalls        TransportCacheGCCallsMetric
+	TLSConnectionStateCounter    TLSConnectionStateMetric
 
 	// RegisterFn, if non-nil, is invoked exactly once by EnsureRegistered().
 	// before the first rest client is constructed. Adapters use this to defer
@@ -252,6 +263,9 @@ func Register(opts RegisterOpts) {
 		}
 		if opts.TransportCacheGCCalls != nil {
 			TransportCacheGCCalls = opts.TransportCacheGCCalls
+		}
+		if opts.TLSConnectionStateCounter != nil {
+			TLSConnectionStateCounter = opts.TLSConnectionStateCounter
 		}
 		if opts.RegisterFn != nil {
 			ensureRegisteredFn = opts.RegisterFn
@@ -315,3 +329,7 @@ func (noopTransportCertRotationGCCalls) Increment() {}
 type noopTransportCacheGCCalls struct{}
 
 func (noopTransportCacheGCCalls) Increment(string) {}
+
+type noopTLSConnectionStateCounter struct{}
+
+func (noopTLSConnectionStateCounter) Increment(tls.ConnectionState) {}
