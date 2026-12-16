@@ -799,15 +799,16 @@ func (m *Manager) PodMightNeedToUnprepareResources(uid types.UID) bool {
 func (m *Manager) GetContainerClaimInfos(pod *v1.Pod, container *v1.Container) ([]*ClaimInfo, error) {
 	claimInfos := make([]*ClaimInfo, 0, len(pod.Spec.ResourceClaims))
 
-	// Build a map of container claims for O(1) lookup
-	containerClaimsMap := make(map[string]bool, len(container.Resources.Claims))
+	// Map each claim that this container uses to the requests it selects.
+	containerClaimsMap := make(map[string][]string, len(container.Resources.Claims))
 	for _, claim := range container.Resources.Claims {
-		containerClaimsMap[claim.Name] = true
+		containerClaimsMap[claim.Name] = append(containerClaimsMap[claim.Name], claim.Request)
 	}
 
 	for i, podResourceClaim := range pod.Spec.ResourceClaims {
 		// Only process claims that this container actually uses
-		if !containerClaimsMap[podResourceClaim.Name] {
+		requestNames, ok := containerClaimsMap[podResourceClaim.Name]
+		if !ok {
 			continue
 		}
 
@@ -829,7 +830,7 @@ func (m *Manager) GetContainerClaimInfos(pod *v1.Pod, container *v1.Container) (
 			if !exists {
 				return fmt.Errorf("unable to get information for ResourceClaim %s", *claimName)
 			}
-			claimInfos = append(claimInfos, claimInfo.DeepCopy())
+			claimInfos = append(claimInfos, claimInfo.forRequests(requestNames))
 			return nil
 		})
 		if err != nil {
@@ -841,14 +842,13 @@ func (m *Manager) GetContainerClaimInfos(pod *v1.Pod, container *v1.Container) (
 	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRAExtendedResource) {
 		// Handle the special claim for extended resources backed by DRA in the pod
 		if pod.Status.ExtendedResourceClaimStatus != nil {
-			var hasExtendedResourceClaim bool
+			var requestNames []string
 			for _, n := range pod.Status.ExtendedResourceClaimStatus.RequestMappings {
 				if n.ContainerName == container.Name {
-					hasExtendedResourceClaim = true
-					break
+					requestNames = append(requestNames, n.RequestName)
 				}
 			}
-			if !hasExtendedResourceClaim {
+			if len(requestNames) == 0 {
 				return claimInfos, nil
 			}
 			claimName := &pod.Status.ExtendedResourceClaimStatus.ResourceClaimName
@@ -857,7 +857,7 @@ func (m *Manager) GetContainerClaimInfos(pod *v1.Pod, container *v1.Container) (
 				if !exists {
 					return fmt.Errorf("unable to get claim info for claim %s in namespace %s", *claimName, pod.Namespace)
 				}
-				claimInfos = append(claimInfos, claimInfo.DeepCopy())
+				claimInfos = append(claimInfos, claimInfo.forRequests(requestNames))
 				return nil
 			})
 			if err != nil {
