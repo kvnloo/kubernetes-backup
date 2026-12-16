@@ -77,6 +77,10 @@ type Scheme struct {
 	// validation such as transition rules and immutability checks.
 	validationFuncs map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
 
+	// featureGateInUseFuncs is a map of funcs to be called with an oldObject to perform in-use detection.
+	// The provided oldObject must be a pointer.
+	featureGateInUseFuncs map[reflect.Type]featureGateInUseFunc
+
 	// converter stores all registered conversion functions. It also has
 	// default converting behavior.
 	converter *conversion.Converter
@@ -106,6 +110,7 @@ func NewScheme() *Scheme {
 		fieldLabelConversionFuncs: map[schema.GroupVersionKind]FieldLabelConversionFunc{},
 		defaulterFuncs:            map[reflect.Type]func(interface{}){},
 		validationFuncs:           map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList{},
+		featureGateInUseFuncs:     map[reflect.Type]featureGateInUseFunc{},
 		versionPriority:           map[string][]string{},
 		schemeName:                naming.GetNameFromCallsite(internalPackages...),
 	}
@@ -392,6 +397,49 @@ func (s *Scheme) ValidateUpdate(ctx context.Context, options map[string]bool, ob
 func (s *Scheme) HasValidationFunc(obj Object) bool {
 	_, ok := s.validationFuncs[reflect.TypeOf(obj)]
 	return ok
+}
+
+type featureGateInUseFunc struct {
+	gates []string
+	inUse func(oldObject interface{}) []string
+}
+
+// AddFeatureGateInUseFunc registers the feature gates guarding fields of
+// srcType and a function that checks if a feature gate is in-use for an
+// oldObject. The registered gates are returned by FeatureGates(), and fn is
+// invoked when FeatureGatesInUse() is called. The function will never be
+// called unless oldObject is non-nil and matches srcType. If this function is
+// invoked twice with the same srcType, the gates and fn passed to the later
+// call will be used instead.
+func (s *Scheme) AddFeatureGateInUseFunc(srcType Object, gates []string, fn func(oldObject interface{}) []string) {
+	s.featureGateInUseFuncs[reflect.TypeOf(srcType)] = featureGateInUseFunc{gates: gates, inUse: fn}
+}
+
+// FeatureGates returns all feature gates registered for the object's type, or
+// nil if none are registered.
+func (s *Scheme) FeatureGates(object Object) []string {
+	if object == nil {
+		return nil
+	}
+	return s.featureGateInUseFuncs[reflect.TypeOf(object)].gates
+}
+
+// FeatureGatesInUse reports which feature gates are in use for the given
+// oldObject. A feature gate is considered in-use if it is set in oldObject
+// according to the registered function. Returns nil if oldObject is nil or no
+// function is registered for its type.
+func (s *Scheme) FeatureGatesInUse(oldObject Object) []string {
+	if oldObject == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(oldObject); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	entry, ok := s.featureGateInUseFuncs[reflect.TypeOf(oldObject)]
+	if !ok || entry.inUse == nil {
+		return nil
+	}
+	return entry.inUse(oldObject)
 }
 
 // Convert will attempt to convert in into out. Both must be pointers. For easy

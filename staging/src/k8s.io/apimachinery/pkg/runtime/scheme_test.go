@@ -1179,3 +1179,51 @@ func TestToOpenAPIDefinitionName(t *testing.T) {
 		})
 	}
 }
+
+func TestSchemeFeatureGatesInUse(t *testing.T) {
+	scheme := runtime.NewScheme()
+
+	obj := &runtimetesting.ExternalSimple{}
+	if gates := scheme.FeatureGates(obj); gates != nil {
+		t.Fatalf("expected nil FeatureGates before registration, got %v", gates)
+	}
+	if inUse := scheme.FeatureGatesInUse(obj); inUse != nil {
+		t.Fatalf("expected nil FeatureGatesInUse before registration, got %v", inUse)
+	}
+
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalSimple)(nil), []string{"Gate"}, func(oldObject interface{}) []string {
+		if oldObject.(*runtimetesting.ExternalSimple).TestString != "" {
+			return []string{"Gate"}
+		}
+		return nil
+	})
+
+	if gates := scheme.FeatureGates(obj); !slices.Equal(gates, []string{"Gate"}) {
+		t.Fatalf("FeatureGates(obj) = %v, want [Gate]", gates)
+	}
+	if gates := scheme.FeatureGates((*runtimetesting.ExternalSimple)(nil)); !slices.Equal(gates, []string{"Gate"}) {
+		t.Fatalf("FeatureGates(typed nil) = %v, want [Gate]", gates)
+	}
+	if gates := scheme.FeatureGates(nil); gates != nil {
+		t.Fatalf("FeatureGates(nil) = %v, want nil", gates)
+	}
+	if gates := scheme.FeatureGates(&runtimetesting.ExternalComplex{}); gates != nil {
+		t.Fatalf("FeatureGates(unregistered) = %v, want nil", gates)
+	}
+
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalSimple{TestString: "x"}); !slices.Equal(inUse, []string{"Gate"}) {
+		t.Fatalf("TestString set: got %v, want [Gate]", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalSimple{}); len(inUse) != 0 {
+		t.Fatalf("TestString empty: got %v, want empty", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(nil); inUse != nil {
+		t.Fatalf("nil oldObject: got %v, want nil", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse((*runtimetesting.ExternalSimple)(nil)); inUse != nil {
+		t.Fatalf("typed nil oldObject: got %v, want nil", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalComplex{}); inUse != nil {
+		t.Fatalf("unregistered oldObject type: got %v, want nil", inUse)
+	}
+}
