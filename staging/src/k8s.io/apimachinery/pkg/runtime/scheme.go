@@ -83,6 +83,9 @@ type Scheme struct {
 	// The provided oldObject must be a pointer.
 	featureGateInUseFuncs map[reflect.Type]featureGateInUseFunc
 
+	// dropFieldFuncs holds generated field-dropping functions, keyed by object type.
+	dropFieldFuncs map[reflect.Type]dropFieldFunc
+
 	// converter stores all registered conversion functions. It also has
 	// default converting behavior.
 	converter *conversion.Converter
@@ -113,6 +116,7 @@ func NewScheme() *Scheme {
 		defaulterFuncs:            map[reflect.Type]func(interface{}){},
 		validationFuncs:           map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList{},
 		featureGateInUseFuncs:     map[reflect.Type]featureGateInUseFunc{},
+		dropFieldFuncs:            map[reflect.Type]dropFieldFunc{},
 		versionPriority:           map[string][]string{},
 		schemeName:                naming.GetNameFromCallsite(internalPackages...),
 	}
@@ -458,6 +462,55 @@ func (s *Scheme) featureGateInUseEntry(oldObject Object) (featureGateInUseFunc, 
 	}
 	entry, ok := s.featureGateInUseFuncs[reflect.TypeOf(oldObject)]
 	return entry, ok
+}
+
+type dropFieldFunc struct {
+	// options is the list of option names referenced by field-dropping rules on this type.
+	options []string
+	// dropFields is the function that performs the actual field dropping.
+	dropFields func(op operation.Operation, object interface{}) bool
+}
+
+// AddDropFieldFuncs registers the field-dropping function for srcType and the
+// options it reads. Callers set an option to true to keep fields an existing
+// object already uses. A second call for the same srcType replaces the first.
+func (s *Scheme) AddDropFieldFuncs(srcType Object, options []string, dropFields func(op operation.Operation, object interface{}) bool) {
+	s.dropFieldFuncs[reflect.TypeOf(srcType)] = dropFieldFunc{options: slices.Clone(options), dropFields: dropFields}
+}
+
+// DropFieldOptions returns an iterator over the options used by drop rules on gvk.
+func (s *Scheme) DropFieldOptions(gvk schema.GroupVersionKind) iter.Seq[string] {
+	t, ok := s.gvkToType[gvk]
+	if !ok {
+		return emptyFeatureGates
+	}
+	options := s.dropFieldFuncs[reflect.PointerTo(t)].options
+	if len(options) == 0 {
+		return emptyFeatureGates
+	}
+	return slices.Values(options)
+}
+
+// DropFields clears fields of object matching op.Options and returns true if
+// anything changed. Unregistered types are a no-op.
+func (s *Scheme) DropFields(op operation.Operation, object Object) bool {
+	info, ok := s.dropFieldFuncs[reflect.TypeOf(object)]
+	if !ok || info.dropFields == nil {
+		return false
+	}
+	return info.dropFields(op, object)
+}
+
+// HasDropFields reports whether field-dropping support is registered for the
+// type behind gvk, letting callers skip the convert round-trip for versions with
+// no droppable fields.
+func (s *Scheme) HasDropFields(gvk schema.GroupVersionKind) bool {
+	t, ok := s.gvkToType[gvk]
+	if !ok {
+		return false
+	}
+	_, ok = s.dropFieldFuncs[reflect.PointerTo(t)]
+	return ok
 }
 
 // Convert will attempt to convert in into out. Both must be pointers. For easy
