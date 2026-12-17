@@ -1279,3 +1279,77 @@ func TestSchemeFeatureGatesInUse(t *testing.T) {
 		t.Fatalf("FeatureGatesInUse after replacement = %v, want [Gate]", inUse)
 	}
 }
+
+func TestSchemeDropFields(t *testing.T) {
+	gvk := schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Simple")
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(gvk, &runtimetesting.ExternalSimple{})
+
+	if scheme.HasDropFields(gvk) {
+		t.Fatal("HasDropFields should be false before registration")
+	}
+
+	scheme.AddDropFieldFuncs((*runtimetesting.ExternalSimple)(nil),
+		[]string{"Gate"},
+		func(op operation.Operation, object interface{}) bool {
+			obj := object.(*runtimetesting.ExternalSimple)
+			if on, defined := op.HasOption("Gate"); defined && !on && obj.TestString != "" {
+				obj.TestString = ""
+				return true
+			}
+			return false
+		})
+
+	if !scheme.HasDropFields(gvk) {
+		t.Fatal("HasDropFields should be true after registration")
+	}
+	if gates := slices.Collect(scheme.DropFieldOptions(gvk)); !slices.Equal(gates, []string{"Gate"}) {
+		t.Fatalf("DropFieldOptions = %v, want [Gate]", gates)
+	}
+	if gates := slices.Collect(scheme.DropFieldOptions(schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Unknown"))); len(gates) != 0 {
+		t.Fatalf("DropFieldOptions for unregistered kind = %v, want empty", gates)
+	}
+
+	obj := &runtimetesting.ExternalSimple{TestString: "set"}
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Create, Options: map[string]bool{"Gate": false}}, obj); !dropped {
+		t.Fatal("DropFields should report true when a field was dropped")
+	}
+	if obj.TestString != "" {
+		t.Fatalf("DropFields should clear TestString when the option is false, got %q", obj.TestString)
+	}
+
+	alreadyUnset := &runtimetesting.ExternalSimple{}
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Create, Options: map[string]bool{"Gate": false}}, alreadyUnset); dropped {
+		t.Fatal("DropFields should report false when disabled field is already unset")
+	}
+
+	kept := &runtimetesting.ExternalSimple{TestString: "set"}
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Update, Options: map[string]bool{"Gate": true}}, kept); dropped {
+		t.Fatal("DropFields should report false when option is true")
+	}
+	if kept.TestString != "set" {
+		t.Fatalf("DropFields should keep TestString when the option is true, got %q", kept.TestString)
+	}
+
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Create}, &runtimetesting.ExternalComplex{}); dropped {
+		t.Fatal("DropFields should report false for an unregistered type")
+	}
+}
+
+func TestSchemeGateSlicesAreCopied(t *testing.T) {
+	gvk := schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Simple")
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(gvk, &runtimetesting.ExternalSimple{})
+
+	gates := []string{"Gate"}
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalSimple)(nil), gates, func(operation.Operation, interface{}) []string { return nil })
+	scheme.AddDropFieldFuncs((*runtimetesting.ExternalSimple)(nil), gates, func(operation.Operation, interface{}) bool { return false })
+	gates[0] = "Changed"
+
+	if got := slices.Collect(scheme.FeatureGates(&runtimetesting.ExternalSimple{})); !slices.Equal(got, []string{"Gate"}) {
+		t.Fatalf("FeatureGates = %v after mutating the caller's slice, want [Gate]", got)
+	}
+	if got := slices.Collect(scheme.DropFieldOptions(gvk)); !slices.Equal(got, []string{"Gate"}) {
+		t.Fatalf("DropFieldOptions = %v after mutating the caller's slice, want [Gate]", got)
+	}
+}
