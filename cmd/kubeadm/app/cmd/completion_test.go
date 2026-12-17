@@ -95,3 +95,22 @@ func TestRunCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestZshCompletion(t *testing.T) {
+	parent := &cobra.Command{Use: "kubeadm"}
+	var out bytes.Buffer
+	const header = "# custom header\n"
+	cmd := newCmdCompletion(&out, header)
+	parent.AddCommand(cmd)
+	parent.SetArgs([]string{"completion", "zsh"})
+	if err := parent.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	// compinit only reads the first line of each file in fpath.
+	if !bytes.HasPrefix(out.Bytes(), []byte("#compdef kubeadm\n")) {
+		t.Error("missing #compdef directive on the first line")
+	}
+	if !bytes.Contains(out.Bytes(), []byte(header)) {
+		t.Error("missing custom boilerplate")
+	}
+}
