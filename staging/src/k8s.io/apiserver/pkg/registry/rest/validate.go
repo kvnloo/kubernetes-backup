@@ -91,9 +91,9 @@ type DeclarativeValidationConfig struct {
 	// mapping option name to whether it is enabled. Every option a resource's validation
 	// tags reference must be defined here; an option that is not defined is reported as an
 	// internal error rather than treated as disabled. Option names often correspond to
-	// feature gates. Options referenced by +k8s:featureGate tags are set
-	// automatically from the feature gate registry and in-use detection. Any value
-	// set explicitly here takes precedence.
+	// feature gates. Options referenced by +k8s:featureGate and +k8s:dropField
+	// tags are set automatically from the feature gate registry and in-use
+	// detection. Any value set explicitly here takes precedence.
 	Options map[string]bool
 
 	// NormalizationRules are applied to field paths when comparing
@@ -136,7 +136,7 @@ func validateDeclaratively(ctx context.Context, scheme *runtime.Scheme, obj, old
 	if err != nil {
 		return field.ErrorList{field.InternalError(nil, err)}
 	}
-	versionedObj, err := scheme.UnsafeConvertToVersion(obj, versionedGroupVersion)
+	versionedObj, err := convertToVersionCached(ctx, scheme, obj, versionedGroupVersion)
 	if err != nil {
 		return field.ErrorList{field.InternalError(nil, fmt.Errorf("unexpected error converting to versioned type: %w", err))}
 	}
@@ -144,7 +144,7 @@ func validateDeclaratively(ctx context.Context, scheme *runtime.Scheme, obj, old
 	switch o.OpType {
 	case operation.Create:
 	case operation.Update:
-		versionedOldObj, err = scheme.UnsafeConvertToVersion(oldObj, versionedGroupVersion)
+		versionedOldObj, err = convertToVersionCached(ctx, scheme, oldObj, versionedGroupVersion)
 		if err != nil {
 			return field.ErrorList{field.InternalError(nil, fmt.Errorf("unexpected error converting to versioned type: %w", err))}
 		}
@@ -152,9 +152,12 @@ func validateDeclaratively(ctx context.Context, scheme *runtime.Scheme, obj, old
 		return field.ErrorList{field.InternalError(nil, fmt.Errorf("unknown operation type: %v", o.OpType))}
 	}
 
-	options, err := ResolveFeatureGateOptions(scheme, featureGateOrDefault(o.featureGate), versionedObj, versionedOldObj, subresources, o.Options)
-	if err != nil {
-		return field.ErrorList{field.InternalError(nil, err)}
+	options, ok := cachedResolvedOptionsFrom(ctx, scheme, versionedGroupVersion, obj, o.Options)
+	if !ok {
+		options, err = ResolveFeatureGateOptions(scheme, featureGateOrDefault(o.featureGate), versionedObj, versionedOldObj, subresources, o.Options)
+		if err != nil {
+			return field.ErrorList{field.InternalError(nil, err)}
+		}
 	}
 	if o.OpType == operation.Create {
 		return scheme.Validate(ctx, options, versionedObj, subresources...)
@@ -196,6 +199,15 @@ func ResolveFeatureGateOptions(scheme *runtime.Scheme, gates featuregate.Feature
 	for gate := range scheme.FeatureGates(versionedObj) {
 		if err := defaultGate(gate); err != nil {
 			return nil, err
+		}
+	}
+	if versionedObj != nil {
+		if gvks, _, err := scheme.ObjectKinds(versionedObj); err == nil && len(gvks) > 0 {
+			for gate := range scheme.DropFieldOptions(gvks[0]) {
+				if err := defaultGate(gate); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	if options == nil {
