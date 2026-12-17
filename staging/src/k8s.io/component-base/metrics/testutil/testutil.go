@@ -42,6 +42,9 @@ type TB interface {
 // without importing prometheus directly (https://github.com/kubernetes/kubernetes/issues/99876).
 type MetricFamily = dto.MetricFamily
 
+// MetricsProtoContentType is the media type for delimited protobuf metrics.
+const MetricsProtoContentType = string(expfmt.FmtProtoDelim)
+
 // GathererFunc is a type alias which enables writing gatherers as a function in tests
 // without importing prometheus directly (https://github.com/kubernetes/kubernetes/issues/99876).
 type GathererFunc = prometheus.GathererFunc
@@ -171,6 +174,34 @@ func AssertHistogramTotalCount(t TB, name string, labelFilter map[string]string,
 	}
 }
 
+// HasNativeHistogramWithPositiveObservations reports whether the family contains
+// a native histogram with a non-zero schema, samples, and positive bucket spans.
+func HasNativeHistogramWithPositiveObservations(mf *MetricFamily) bool {
+	if mf.GetType() != dto.MetricType_HISTOGRAM {
+		return false
+	}
+	for _, m := range mf.GetMetric() {
+		h := m.GetHistogram()
+		if h.GetSchema() != 0 && h.GetSampleCount() > 0 && len(h.GetPositiveSpan()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// HasClassicHistogram reports whether the family contains a histogram with classic buckets.
+func HasClassicHistogram(mf *MetricFamily) bool {
+	if mf.GetType() != dto.MetricType_HISTOGRAM {
+		return false
+	}
+	for _, m := range mf.GetMetric() {
+		if len(m.GetHistogram().GetBucket()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // AssertHasNativeHistogram verifies that a native histogram metric with the given labels exists and has valid data.
 func AssertHasNativeHistogram(t TB, mf *dto.MetricFamily, labelFilter map[string]string) {
 	if mf.GetType() != dto.MetricType_HISTOGRAM {
@@ -213,7 +244,7 @@ func ScrapeMetricsProto(url string, client *http.Client) (map[string]*dto.Metric
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 	// Request protobuf format to get native histogram data
-	req.Header.Set("Accept", string(expfmt.NewFormat(expfmt.TypeProtoDelim)))
+	req.Header.Set("Accept", MetricsProtoContentType)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -225,7 +256,6 @@ func ScrapeMetricsProto(url string, client *http.Client) (map[string]*dto.Metric
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
-	// Parse protobuf format
 	decoder := expfmt.NewDecoder(resp.Body, expfmt.ResponseFormat(resp.Header))
 	result := make(map[string]*dto.MetricFamily)
 	for {
@@ -239,4 +269,22 @@ func ScrapeMetricsProto(url string, client *http.Client) (map[string]*dto.Metric
 		result[mf.GetName()] = &mf
 	}
 	return result, nil
+}
+
+// FindMetricFamilyProto reads delimited protobuf metrics up to the first family
+// with the given name. It returns nil if the stream ends without a match.
+func FindMetricFamilyProto(in io.Reader, name string) (*MetricFamily, error) {
+	decoder := expfmt.NewDecoder(in, expfmt.NewFormat(expfmt.TypeProtoDelim))
+	for {
+		var mf MetricFamily
+		if err := decoder.Decode(&mf); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("failed to decode metric: %w", err)
+		}
+		if mf.GetName() == name {
+			return &mf, nil
+		}
+	}
 }

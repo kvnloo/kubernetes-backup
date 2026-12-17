@@ -17,6 +17,7 @@ limitations under the License.
 package testutil
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"reflect"
@@ -28,6 +29,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	promclient "github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 	"k8s.io/component-base/metrics"
 	"k8s.io/utils/ptr"
 )
@@ -76,6 +78,67 @@ func samples2Histogram(samples []float64, upperBounds []float64) Histogram {
 	}
 	return Histogram{
 		&histogram,
+	}
+}
+
+func TestFindMetricFamilyProtoHistograms(t *testing.T) {
+	classic := samples2Histogram([]float64{0.5}, []float64{1})
+	native := samples2NativeHistogram([]float64{0.5})
+	dual := samples2NativeHistogram([]float64{0.5})
+	dual.Bucket = classic.Bucket
+	emptyNative := samples2NativeHistogram(nil)
+	tests := []struct {
+		name        string
+		histogram   Histogram
+		wantClassic bool
+		wantNative  bool
+	}{
+		{name: "classic", histogram: classic, wantClassic: true},
+		{name: "native", histogram: native, wantNative: true},
+		{name: "dual", histogram: dual, wantClassic: true, wantNative: true},
+		{name: "native_without_observations", histogram: emptyNative},
+	}
+
+	var payload bytes.Buffer
+	encoder := expfmt.NewEncoder(&payload, expfmt.NewFormat(expfmt.TypeProtoDelim))
+	for _, test := range tests {
+		if err := encoder.Encode(&MetricFamily{
+			Name:   new(test.name),
+			Type:   dto.MetricType_HISTOGRAM.Enum(),
+			Metric: []*dto.Metric{{Histogram: test.histogram.Histogram}},
+		}); err != nil {
+			t.Fatalf("encode metric %q: %v", test.name, err)
+		}
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mf, err := FindMetricFamilyProto(bytes.NewReader(payload.Bytes()), test.name)
+			if err != nil {
+				t.Fatalf("find metric family %q: %v", test.name, err)
+			}
+			if mf == nil {
+				t.Fatalf("metric family %q not found", test.name)
+			}
+			if got := HasClassicHistogram(mf); got != test.wantClassic {
+				t.Errorf("HasClassicHistogram() = %t, want %t", got, test.wantClassic)
+			}
+			if got := HasNativeHistogramWithPositiveObservations(mf); got != test.wantNative {
+				t.Errorf("HasNativeHistogramWithPositiveObservations() = %t, want %t", got, test.wantNative)
+			}
+		})
+	}
+
+	if mf, err := FindMetricFamilyProto(bytes.NewReader(payload.Bytes()), "missing"); mf != nil || err != nil {
+		t.Errorf("missing metric family: got %v, %v, want nil, nil", mf, err)
+	}
+
+	truncated := payload.Bytes()[:payload.Len()-1]
+	if mf, err := FindMetricFamilyProto(bytes.NewReader(truncated), "dual"); mf == nil || err != nil {
+		t.Errorf("find metric family before the truncated record: got %v, %v", mf, err)
+	}
+	if _, err := FindMetricFamilyProto(bytes.NewReader(truncated), "native_without_observations"); err == nil {
+		t.Error("expected a decode error when reaching the truncated metric family")
 	}
 }
 
