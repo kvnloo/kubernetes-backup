@@ -187,6 +187,153 @@ func TestEnsurePodGroupForReplicaSet(t *testing.T) {
 	}
 }
 
+func TestEnsurePodGroupForReplicaSetCompositeWorkload(t *testing.T) {
+	ctx := context.Background()
+
+	makeCompositeWorkload := func(minCount int32) *schedulingv1beta1.Workload {
+		return &schedulingv1beta1.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "parent-workload",
+				Namespace: metav1.NamespaceDefault,
+				UID:       types.UID("parent-wl-uid"),
+			},
+			Spec: schedulingv1beta1.WorkloadSpec{
+				CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+					{
+						Name: "root",
+						CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+							{
+								Name: "sub-group",
+								PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{{
+									Name: "workers",
+									SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+										Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: minCount},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	rs := newReplicaSet(2, map[string]string{"name": "foo"})
+	rs.Name = "inference-abc123"
+	pgName := workloadbuilder.GeneratePodGroupName("parent-workload", "workers", rs.UID)
+	ownedPodGroup := func(minCount int32) *schedulingv1beta1.PodGroup {
+		pg := newPodGroup(pgName, rs.Namespace, minCount, *metav1.NewControllerRef(rs, apps.SchemeGroupVersion.WithKind("ReplicaSet")))
+		pg.Spec.WorkloadRef = &schedulingv1beta1.WorkloadReference{WorkloadName: "parent-workload", TemplateName: "workers"}
+		return pg
+	}
+
+	testCases := map[string]struct {
+		templateName      string
+		workloadMinCount  int32
+		existingPodGroup  *schedulingv1beta1.PodGroup
+		compositePodGroup bool
+		wantGangMinCount  int32
+		wantErrContains   string
+	}{
+		"creates PodGroup from nested template in composite Workload": {
+			templateName:      "workers",
+			workloadMinCount:  4,
+			compositePodGroup: true,
+			wantGangMinCount:  4,
+		},
+		"patches PodGroup minCount from nested template in composite Workload": {
+			templateName:      "workers",
+			workloadMinCount:  7,
+			existingPodGroup:  ownedPodGroup(4),
+			compositePodGroup: true,
+			wantGangMinCount:  7,
+		},
+		"rejects nested template when CompositePodGroup is disabled": {
+			templateName:      "workers",
+			workloadMinCount:  4,
+			compositePodGroup: false,
+			wantErrContains:   "not found in workload",
+		},
+		"rejects targeting a CompositePodGroupTemplate name": {
+			templateName:      "sub-group",
+			workloadMinCount:  4,
+			compositePodGroup: true,
+			wantErrContains:   "not found in workload",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			if tc.compositePodGroup {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.GenericWorkload:                 true,
+					features.WorkloadWithDeployment:          true,
+					features.TopologyAwareWorkloadScheduling: true,
+					features.CompositePodGroup:               true,
+				})
+			} else {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.GenericWorkload:        true,
+					features.WorkloadWithDeployment: true,
+					features.CompositePodGroup:      false,
+				})
+			}
+
+			rsCopy := rs.DeepCopy()
+			rsCopy.Annotations = map[string]string{
+				apischeduling.WorkloadNameAnnotation:      "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation: tc.templateName,
+			}
+			workload := makeCompositeWorkload(tc.workloadMinCount)
+
+			var objs []runtime.Object
+			if tc.existingPodGroup != nil {
+				objs = append(objs, tc.existingPodGroup)
+			}
+			client := fake.NewSimpleClientset(objs...)
+			rsc, sharedInformers := testNewReplicaSetControllerFromClient(t, client, nil, BurstReplicas)
+			if err := sharedInformers.Scheduling().V1beta1().Workloads().Informer().GetIndexer().Add(workload); err != nil {
+				t.Fatalf("adding Workload to informer: %v", err)
+			}
+			if tc.existingPodGroup != nil {
+				if err := sharedInformers.Scheduling().V1beta1().PodGroups().Informer().GetIndexer().Add(tc.existingPodGroup); err != nil {
+					t.Fatalf("adding PodGroup to informer: %v", err)
+				}
+			}
+
+			got, err := rsc.ensurePodGroupForReplicaSet(ctx, rsCopy)
+			if tc.wantErrContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Fatalf("ensurePodGroupForReplicaSet() error = %v, want error containing %q", err, tc.wantErrContains)
+				}
+				if got != nil {
+					t.Fatalf("ensurePodGroupForReplicaSet() = PodGroup %q, want nil on error", got.Name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ensurePodGroupForReplicaSet() returned unexpected error: %v", err)
+			}
+			if got == nil {
+				t.Fatal("ensurePodGroupForReplicaSet() = nil, want a PodGroup")
+			}
+			stored, err := client.SchedulingV1beta1().PodGroups(rsCopy.Namespace).Get(ctx, pgName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("getting PodGroup %q after ensure: %v", pgName, err)
+			}
+			if !metav1.IsControlledBy(stored, rsCopy) || len(stored.OwnerReferences) != 1 {
+				t.Fatalf("PodGroup ownerReferences = %#v, want a single controller ref to ReplicaSet %q", stored.OwnerReferences, rsCopy.Name)
+			}
+			if stored.Spec.WorkloadRef == nil || stored.Spec.WorkloadRef.WorkloadName != workload.Name || stored.Spec.WorkloadRef.TemplateName != tc.templateName {
+				t.Fatalf("PodGroup WorkloadRef = %#v, want workload %q template %q", stored.Spec.WorkloadRef, workload.Name, tc.templateName)
+			}
+			if stored.Spec.SchedulingPolicy.Gang == nil || stored.Spec.SchedulingPolicy.Gang.MinCount != tc.wantGangMinCount {
+				t.Fatalf("PodGroup gang policy = %#v, want minCount %d", stored.Spec.SchedulingPolicy.Gang, tc.wantGangMinCount)
+			}
+		})
+	}
+}
+
 func TestEnsurePodGroupForReplicaSetUsesReplicaSetPriorityClassName(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.GenericWorkload:        true,
