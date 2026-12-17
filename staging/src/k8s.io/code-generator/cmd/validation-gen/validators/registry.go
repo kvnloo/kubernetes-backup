@@ -153,6 +153,9 @@ func (reg *registry) ExtractTagValidations(context Context, tags ...codetags.Tag
 		if err := typeCheck(tag, tv.Docs()); err != nil {
 			return Validations{}, fmt.Errorf("tag %q: %w", tag.Name, err)
 		}
+		if err := reg.checkNestedDeclarations(tag); err != nil {
+			return Validations{}, err
+		}
 		if theseValidations, err := tv.GetValidations(context, tag); err != nil {
 			return Validations{}, fmt.Errorf("tag %q: %w", tag.Name, err)
 		} else {
@@ -160,6 +163,18 @@ func (reg *registry) ExtractTagValidations(context Context, tags ...codetags.Tag
 		}
 	}
 	return accumulatedValidations, nil
+}
+
+// checkNestedDeclarations rejects featureGate under any wrapper tag. Checked on
+// the raw tag chain because some wrappers (like ifMode) discard declarations.
+func (reg *registry) checkNestedDeclarations(tag codetags.Tag) error {
+	featureGate := reg.prefix + featureGateTagName
+	for outer := tag; outer.ValueType == codetags.ValueTypeTag && outer.ValueTag != nil; outer = *outer.ValueTag {
+		if outer.ValueTag.Name == featureGate {
+			return fmt.Errorf("+%s cannot be nested under +%s", featureGate, outer.Name)
+		}
+	}
+	return nil
 }
 
 func (reg *registry) sortTags(tags []codetags.Tag) []codetags.Tag {
