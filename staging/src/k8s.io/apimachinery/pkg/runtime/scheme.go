@@ -19,7 +19,9 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"iter"
 	"reflect"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/operation"
@@ -77,6 +79,10 @@ type Scheme struct {
 	// validation such as transition rules and immutability checks.
 	validationFuncs map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
 
+	// featureGateInUseFuncs holds the registered feature gates and in-use functions per type.
+	// The provided oldObject must be a pointer.
+	featureGateInUseFuncs map[reflect.Type]featureGateInUseFunc
+
 	// converter stores all registered conversion functions. It also has
 	// default converting behavior.
 	converter *conversion.Converter
@@ -106,6 +112,7 @@ func NewScheme() *Scheme {
 		fieldLabelConversionFuncs: map[schema.GroupVersionKind]FieldLabelConversionFunc{},
 		defaulterFuncs:            map[reflect.Type]func(interface{}){},
 		validationFuncs:           map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList{},
+		featureGateInUseFuncs:     map[reflect.Type]featureGateInUseFunc{},
 		versionPriority:           map[string][]string{},
 		schemeName:                naming.GetNameFromCallsite(internalPackages...),
 	}
@@ -392,6 +399,65 @@ func (s *Scheme) ValidateUpdate(ctx context.Context, options map[string]bool, ob
 func (s *Scheme) HasValidationFunc(obj Object) bool {
 	_, ok := s.validationFuncs[reflect.TypeOf(obj)]
 	return ok
+}
+
+type featureGateInUseFunc struct {
+	gates         []string
+	inUse         func(oldObject interface{}) []string
+	inUseInStatus func(oldObject interface{}) []string
+}
+
+// AddFeatureGateInUseFunc registers the feature gates for srcType and functions
+// that report which of them an existing object uses. When a type has a status
+// subresource, inUse covers non-status fields and inUseInStatus covers status
+// (and may be nil). A second call for the same srcType replaces the first.
+func (s *Scheme) AddFeatureGateInUseFunc(srcType Object, gates []string, inUse, inUseInStatus func(oldObject interface{}) []string) {
+	s.featureGateInUseFuncs[reflect.TypeOf(srcType)] = featureGateInUseFunc{gates: slices.Clone(gates), inUse: inUse, inUseInStatus: inUseInStatus}
+}
+
+func emptyFeatureGates(func(string) bool) {}
+
+// FeatureGates returns an iterator over the feature gates registered for the object's type.
+func (s *Scheme) FeatureGates(object Object) iter.Seq[string] {
+	if object == nil {
+		return emptyFeatureGates
+	}
+	gates := s.featureGateInUseFuncs[reflect.TypeOf(object)].gates
+	if len(gates) == 0 {
+		return emptyFeatureGates
+	}
+	return slices.Values(gates)
+}
+
+// FeatureGatesInUse reports which feature gates oldObject uses outside status.
+// Returns nil if oldObject is nil or unregistered.
+func (s *Scheme) FeatureGatesInUse(oldObject Object) []string {
+	entry, ok := s.featureGateInUseEntry(oldObject)
+	if !ok || entry.inUse == nil {
+		return nil
+	}
+	return entry.inUse(oldObject)
+}
+
+// FeatureGatesInUseInStatus reports which feature gates oldObject uses in status.
+// Returns nil if oldObject is nil or has no status function registered.
+func (s *Scheme) FeatureGatesInUseInStatus(oldObject Object) []string {
+	entry, ok := s.featureGateInUseEntry(oldObject)
+	if !ok || entry.inUseInStatus == nil {
+		return nil
+	}
+	return entry.inUseInStatus(oldObject)
+}
+
+func (s *Scheme) featureGateInUseEntry(oldObject Object) (featureGateInUseFunc, bool) {
+	if oldObject == nil {
+		return featureGateInUseFunc{}, false
+	}
+	if v := reflect.ValueOf(oldObject); v.Kind() == reflect.Pointer && v.IsNil() {
+		return featureGateInUseFunc{}, false
+	}
+	entry, ok := s.featureGateInUseFuncs[reflect.TypeOf(oldObject)]
+	return entry, ok
 }
 
 // Convert will attempt to convert in into out. Both must be pointers. For easy

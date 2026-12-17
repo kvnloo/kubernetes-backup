@@ -1179,3 +1179,88 @@ func TestToOpenAPIDefinitionName(t *testing.T) {
 		})
 	}
 }
+
+func TestSchemeFeatureGatesInUse(t *testing.T) {
+	scheme := runtime.NewScheme()
+
+	obj := &runtimetesting.ExternalComplex{}
+	if gates := slices.Collect(scheme.FeatureGates(obj)); len(gates) != 0 {
+		t.Fatalf("expected empty FeatureGates before registration, got %v", gates)
+	}
+	if inUse := scheme.FeatureGatesInUse(obj); inUse != nil {
+		t.Fatalf("expected nil FeatureGatesInUse before registration, got %v", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUseInStatus(obj); inUse != nil {
+		t.Fatalf("expected nil FeatureGatesInUseInStatus before registration, got %v", inUse)
+	}
+
+	registeredGates := []string{"SpecGate", "StatusGate"}
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalComplex)(nil), registeredGates,
+		func(oldObject interface{}) []string {
+			if oldObject.(*runtimetesting.ExternalComplex).String != "" {
+				return []string{"SpecGate"}
+			}
+			return nil
+		},
+		func(oldObject interface{}) []string {
+			if oldObject.(*runtimetesting.ExternalComplex).Integer != 0 {
+				return []string{"StatusGate"}
+			}
+			return nil
+		})
+	registeredGates[0] = "Mutated"
+
+	wantGates := []string{"SpecGate", "StatusGate"}
+	if gates := slices.Collect(scheme.FeatureGates(obj)); !slices.Equal(gates, wantGates) {
+		t.Fatalf("FeatureGates(obj) = %v, want %v", gates, wantGates)
+	}
+	if gates := slices.Collect(scheme.FeatureGates((*runtimetesting.ExternalComplex)(nil))); !slices.Equal(gates, wantGates) {
+		t.Fatalf("FeatureGates(typed nil) = %v, want %v", gates, wantGates)
+	}
+	if gates := slices.Collect(scheme.FeatureGates(nil)); len(gates) != 0 {
+		t.Fatalf("FeatureGates(nil) = %v, want empty", gates)
+	}
+	if gates := slices.Collect(scheme.FeatureGates(&runtimetesting.ExternalSimple{})); len(gates) != 0 {
+		t.Fatalf("FeatureGates(unregistered) = %v, want empty", gates)
+	}
+
+	both := &runtimetesting.ExternalComplex{String: "x", Integer: 1}
+	if inUse := scheme.FeatureGatesInUse(both); !slices.Equal(inUse, []string{"SpecGate"}) {
+		t.Fatalf("FeatureGatesInUse must exclude status: got %v, want [SpecGate]", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUseInStatus(both); !slices.Equal(inUse, []string{"StatusGate"}) {
+		t.Fatalf("FeatureGatesInUseInStatus must include only status: got %v, want [StatusGate]", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalComplex{Integer: 1}); len(inUse) != 0 {
+		t.Fatalf("status only: FeatureGatesInUse got %v, want empty", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUseInStatus(&runtimetesting.ExternalComplex{String: "x"}); len(inUse) != 0 {
+		t.Fatalf("spec only: FeatureGatesInUseInStatus got %v, want empty", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalComplex{}); len(inUse) != 0 {
+		t.Fatalf("nothing set: got %v, want empty", inUse)
+	}
+	for name, fn := range map[string]func(runtime.Object) []string{
+		"FeatureGatesInUse":         scheme.FeatureGatesInUse,
+		"FeatureGatesInUseInStatus": scheme.FeatureGatesInUseInStatus,
+	} {
+		if inUse := fn(nil); inUse != nil {
+			t.Fatalf("%s(nil) = %v, want nil", name, inUse)
+		}
+		if inUse := fn((*runtimetesting.ExternalComplex)(nil)); inUse != nil {
+			t.Fatalf("%s(typed nil) = %v, want nil", name, inUse)
+		}
+		if inUse := fn(&runtimetesting.ExternalSimple{}); inUse != nil {
+			t.Fatalf("%s(unregistered type) = %v, want nil", name, inUse)
+		}
+	}
+
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalSimple)(nil), []string{"Gate"},
+		func(interface{}) []string { return []string{"Gate"} }, nil)
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalSimple{}); !slices.Equal(inUse, []string{"Gate"}) {
+		t.Fatalf("FeatureGatesInUse = %v, want [Gate]", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUseInStatus(&runtimetesting.ExternalSimple{}); inUse != nil {
+		t.Fatalf("FeatureGatesInUseInStatus without a status func = %v, want nil", inUse)
+	}
+}
