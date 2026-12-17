@@ -181,7 +181,8 @@ func PatchStaticPod(pod *v1.Pod, patchesDir string, output io.Writer) (*v1.Pod, 
 
 	pod2, ok := obj.(*v1.Pod)
 	if !ok {
-		return pod, errors.Wrap(err, "patched manifest is not a valid Pod object")
+		// UniversalUnmarshal returns a nil error for any decoded object.
+		return pod, errors.Errorf("patched manifest is not a valid Pod object, got %T", obj)
 	}
 
 	return pod2, nil
