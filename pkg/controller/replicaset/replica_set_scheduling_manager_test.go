@@ -228,15 +228,32 @@ func TestEnsurePodGroupForReplicaSetCompositeWorkload(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		templateName      string
-		workloadMinCount  int32
-		existingPodGroup  *schedulingv1beta1.PodGroup
-		compositePodGroup bool
-		wantGangMinCount  int32
-		wantErrContains   string
+		templateName        string
+		parentComposite     *string
+		workloadMinCount    int32
+		existingPodGroup    *schedulingv1beta1.PodGroup
+		compositePodGroup   bool
+		wantGangMinCount    int32
+		wantParentComposite string
+		wantErrContains     string
 	}{
 		"creates PodGroup from nested template in composite Workload": {
 			templateName:      "workers",
+			workloadMinCount:  4,
+			compositePodGroup: true,
+			wantGangMinCount:  4,
+		},
+		"creates PodGroup from nested template with parent-compositepodgroup annotation": {
+			templateName:        "workers",
+			parentComposite:     new("parent-cpg"),
+			workloadMinCount:    4,
+			compositePodGroup:   true,
+			wantGangMinCount:    4,
+			wantParentComposite: "parent-cpg",
+		},
+		"omits ParentCompositePodGroupName when parent-compositepodgroup annotation is empty": {
+			templateName:      "workers",
+			parentComposite:   new(""),
 			workloadMinCount:  4,
 			compositePodGroup: true,
 			wantGangMinCount:  4,
@@ -284,6 +301,9 @@ func TestEnsurePodGroupForReplicaSetCompositeWorkload(t *testing.T) {
 				apischeduling.WorkloadNameAnnotation:      "parent-workload",
 				apischeduling.GroupTemplateNameAnnotation: tc.templateName,
 			}
+			if tc.parentComposite != nil {
+				rsCopy.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = *tc.parentComposite
+			}
 			workload := makeCompositeWorkload(tc.workloadMinCount)
 
 			var objs []runtime.Object
@@ -329,6 +349,13 @@ func TestEnsurePodGroupForReplicaSetCompositeWorkload(t *testing.T) {
 			}
 			if stored.Spec.SchedulingPolicy.Gang == nil || stored.Spec.SchedulingPolicy.Gang.MinCount != tc.wantGangMinCount {
 				t.Fatalf("PodGroup gang policy = %#v, want minCount %d", stored.Spec.SchedulingPolicy.Gang, tc.wantGangMinCount)
+			}
+			if tc.wantParentComposite == "" {
+				if stored.Spec.ParentCompositePodGroupName != nil {
+					t.Fatalf("PodGroup parentCompositePodGroupName = %q, want nil", *stored.Spec.ParentCompositePodGroupName)
+				}
+			} else if stored.Spec.ParentCompositePodGroupName == nil || *stored.Spec.ParentCompositePodGroupName != tc.wantParentComposite {
+				t.Fatalf("PodGroup parentCompositePodGroupName = %v, want %q", stored.Spec.ParentCompositePodGroupName, tc.wantParentComposite)
 			}
 		})
 	}
