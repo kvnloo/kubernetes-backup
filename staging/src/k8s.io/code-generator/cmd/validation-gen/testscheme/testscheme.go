@@ -120,6 +120,10 @@ func (s *Scheme) featureGatesInUse(oldObject any, pick func(featureGateInUseFunc
 		return nil
 	}
 	inUse := fn(oldObject)
+	gvk := gvkForObject(oldObject)
+	for _, gate := range inUse {
+		coverage.RecordObservedFeatureGate(gvk, gate, coverage.FeatureGateInUse)
+	}
 	return inUse
 }
 
@@ -142,7 +146,11 @@ func (s *Scheme) DropFieldOptions(object any) []string {
 // DropDisabledFields runs object's drop function with resolved op.Options.
 func (s *Scheme) DropDisabledFields(op operation.Operation, object any) bool {
 	if info, ok := s.dropFieldInfoByType[reflect.TypeOf(object)]; ok && info.drop != nil {
-		return info.drop(op, object)
+		gvk := gvkForObject(object)
+		obs := coverage.BeginDropFieldObservation(gvk, op.Request.SubresourcePath(), op.Options, op.Type, object)
+		dropped := info.drop(op, object)
+		obs.Finish(object)
+		return dropped
 	}
 	return false
 }
@@ -174,7 +182,10 @@ func (s *Scheme) Validate(ctx context.Context, options map[string]bool, object a
 		return s.registrationErrors // short circuit with registration errors if any are present
 	}
 	if fn, ok := s.validationFuncs[reflect.TypeOf(object)]; ok {
-		return fn(ctx, operation.Operation{Type: operation.Create, Request: operation.Request{Subresources: subresources}, Options: options}, object, nil)
+		op := operation.Operation{Type: operation.Create, Request: operation.Request{Subresources: subresources}, Options: options}
+		errs := fn(ctx, op, object, nil)
+		coverage.RecordObservedRules(gvkForObject(object), errs)
+		return errs
 	}
 	return nil
 }
@@ -185,9 +196,21 @@ func (s *Scheme) ValidateUpdate(ctx context.Context, options map[string]bool, ob
 		return s.registrationErrors // short circuit with registration errors if any are present
 	}
 	if fn, ok := s.validationFuncs[reflect.TypeOf(object)]; ok {
-		return fn(ctx, operation.Operation{Type: operation.Update, Request: operation.Request{Subresources: subresources}, Options: options}, object, oldObject)
+		op := operation.Operation{Type: operation.Update, Request: operation.Request{Subresources: subresources}, Options: options}
+		errs := fn(ctx, op, object, oldObject)
+		coverage.RecordObservedRules(gvkForObject(object), errs)
+		return errs
 	}
 	return nil
+}
+
+func gvkForObject(object any) schema.GroupVersionKind {
+	rt := reflect.TypeOf(object)
+	for rt.Kind() == reflect.Pointer {
+		rt = rt.Elem()
+	}
+	pkgName, _, _ := strings.Cut(rt.String(), ".")
+	return schema.GroupVersionKind{Group: rt.PkgPath(), Version: pkgName, Kind: rt.Name()}
 }
 
 // Register adds a scheme setup function to the list.
@@ -480,20 +503,8 @@ func (v *ValidationTester) ExpectMatches(matcher field.ErrorMatcher, expected fi
 }
 
 func (v *ValidationTester) validate() field.ErrorList {
-	var errs field.ErrorList
 	if v.isUpdate {
-		errs = v.s.ValidateUpdate(context.Background(), v.options, v.value, v.oldValue, v.subresources...)
-	} else {
-		errs = v.s.Validate(context.Background(), v.options, v.value, v.subresources...)
+		return v.s.ValidateUpdate(context.Background(), v.options, v.value, v.oldValue, v.subresources...)
 	}
-
-	rt := reflect.TypeOf(v.value)
-	for rt.Kind() == reflect.Pointer {
-		rt = rt.Elem()
-	}
-	pkgName := strings.Split(rt.String(), ".")[0]
-	gvk := schema.GroupVersionKind{Group: rt.PkgPath(), Version: pkgName, Kind: rt.Name()}
-	coverage.RecordObservedRules(gvk, errs)
-
-	return errs
+	return v.s.Validate(context.Background(), v.options, v.value, v.subresources...)
 }
