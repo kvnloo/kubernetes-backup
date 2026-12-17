@@ -18,6 +18,8 @@ package generators
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/code-generator/cmd/validation-gen/util"
@@ -375,11 +377,155 @@ func enumConsistency(tagPrefix string) lintRule {
 	}
 }
 
+type gateCondition struct {
+	option  string
+	enabled bool
+}
+
+type gatedLeaf struct {
+	name       string
+	conditions []gateCondition
+}
+
+type gateTags struct {
+	prefix string
+	gates  []string
+	leaves []gatedLeaf
+}
+
+// collectGateTags gathers gate-related tags that apply to the field as a whole.
+func collectGateTags(tagPrefix string, tags []codetags.Tag) gateTags {
+	g := gateTags{prefix: tagPrefix}
+	for _, tag := range tags {
+		if tag.Name == tagPrefix+"featureGate" {
+			if tag.Value != "" && !slices.Contains(g.gates, tag.Value) {
+				g.gates = append(g.gates, tag.Value)
+			}
+			continue
+		}
+		g.walk(tag, nil)
+	}
+	return g
+}
+
+func (g *gateTags) walk(tag codetags.Tag, conditions []gateCondition) {
+	switch tag.Name {
+	case g.prefix + "ifEnabled", g.prefix + "ifDisabled":
+		arg, ok := tag.PositionalArg()
+		if !ok || tag.ValueTag == nil {
+			return
+		}
+		condition := gateCondition{option: arg.Value, enabled: tag.Name == g.prefix+"ifEnabled"}
+		g.walk(*tag.ValueTag, append(slices.Clone(conditions), condition))
+	case g.prefix + "alpha", g.prefix + "beta":
+		if tag.ValueTag != nil {
+			g.walk(*tag.ValueTag, conditions)
+		}
+	default:
+		if tag.ValueTag == nil {
+			g.leaves = append(g.leaves, gatedLeaf{name: strings.TrimPrefix(tag.Name, g.prefix), conditions: conditions})
+		}
+	}
+}
+
+func (g gateTags) has(name string, conditions ...gateCondition) bool {
+	for _, l := range g.leaves {
+		if l.name == name && slices.Equal(l.conditions, conditions) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g gateTags) under(name string, c gateCondition) []gatedLeaf {
+	var found []gatedLeaf
+	for _, l := range g.leaves {
+		if l.name == name && slices.Contains(l.conditions, c) {
+			found = append(found, l)
+		}
+	}
+	return found
+}
+
+func (g gateTags) render(l gatedLeaf) string {
+	var b strings.Builder
+	for _, c := range l.conditions {
+		name := "ifDisabled"
+		if c.enabled {
+			name = "ifEnabled"
+		}
+		fmt.Fprintf(&b, "+%s%s(%s)=", g.prefix, name, c.option)
+	}
+	fmt.Fprintf(&b, "+%s%s", g.prefix, l.name)
+	return b.String()
+}
+
+func fieldGateRule(tagPrefix string, check func(g gateTags) []string) lintRule {
+	return func(container *types.Type, t *types.Type, tags []codetags.Tag) (string, error) {
+		if container == nil || container.Kind != types.Struct || container == t {
+			return "", nil
+		}
+		return strings.Join(check(collectGateTags(tagPrefix, tags)), "; "), nil
+	}
+}
+
+// featureGateNeedsEnforcement requires a field with +k8s:featureGate to be
+// forbidden when that gate is disabled. Without this, a user could set the field
+// when the feature gate is disabled and cause the resource to be detected as
+// in-use, effectively bypassing the feature gate.
+func featureGateNeedsEnforcement(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		for _, gate := range g.gates {
+			if g.has("forbidden", gateCondition{option: gate}) {
+				continue
+			}
+			msgs = append(msgs, fmt.Sprintf("+%[1]sfeatureGate=%[2]s requires +%[1]sifDisabled(%[2]s)=+%[1]sforbidden on the same field", tagPrefix, gate))
+		}
+		return msgs
+	})
+}
+
+func featureGateNotRequired(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		if !g.has("required") {
+			return nil
+		}
+		var msgs []string
+		for _, gate := range g.gates {
+			msgs = append(msgs, fmt.Sprintf("+%[1]sfeatureGate=%[2]s cannot be combined with +%[1]srequired: every create would fail while %[2]s is disabled", tagPrefix, gate))
+		}
+		return msgs
+	})
+}
+
+// featureGateNotImmutable rejects combining +k8s:featureGate=G with
+// +k8s:ifDisabled(G)=+k8s:immutable. Because a stored value on any field tagged
+// with +k8s:featureGate=G marks G as in use, option G is set to true on update
+// even when the gate is disabled, so the ifDisabled immutable rule is skipped.
+// When G is not in use, the field cannot be set while the gate is disabled
+// anyway. It is misleading to allow immutable here because the field can never
+// reach a state where it is actually immutable.
+func featureGateNotImmutable(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		for _, gate := range g.gates {
+			for _, l := range g.under("immutable", gateCondition{option: gate}) {
+				msgs = append(msgs, fmt.Sprintf("%s never fires with +%sfeatureGate=%s: a stored value puts %s in use, which enables the option", g.render(l), tagPrefix, gate, gate))
+			}
+		}
+		return msgs
+	})
+}
+
 func lintRules(extractor validators.ValidationExtractor, tagPrefix string) []lintRule {
 	return []lintRule{
 		alphaBetaPrefix(tagPrefix),
 		enumConsistency(tagPrefix),
 		requiredAndOptional(extractor, tagPrefix),
 		nonPointerStructRequiredness(extractor, tagPrefix),
+		featureGateNeedsEnforcement(tagPrefix),
+		featureGateNotRequired(tagPrefix),
+		featureGateNotImmutable(tagPrefix),
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -43,24 +44,61 @@ import (
 	"sigs.k8s.io/randfill"
 )
 
+type featureGateInUseFunc struct {
+	gates []string
+	inUse func(op operation.Operation, oldObject interface{}) []string
+}
+
 // Scheme is similar to runtime.Scheme, but for validation testing purposes. Scheme only supports validation,
 // supports registration of any type (not just runtime.Object) and implements Register directly, allowing it
 // to also be used as a scheme builder.
 // Must only be used with tests that perform all registration before calls to validate.
 type Scheme struct {
-	validationFuncs    map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
-	registrationErrors field.ErrorList
+	validationFuncs       map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
+	featureGateInUseFuncs map[reflect.Type]featureGateInUseFunc
+	registrationErrors    field.ErrorList
 }
 
 // New creates a new Scheme.
 func New() *Scheme {
-	return &Scheme{validationFuncs: map[reflect.Type]func(ctx context.Context, op operation.Operation, object interface{}, oldObject interface{}) field.ErrorList{}}
+	return &Scheme{
+		validationFuncs:       map[reflect.Type]func(ctx context.Context, op operation.Operation, object interface{}, oldObject interface{}) field.ErrorList{},
+		featureGateInUseFuncs: map[reflect.Type]featureGateInUseFunc{},
+	}
 }
 
 // AddValidationFunc registers a validation function.
 // Last writer wins.
 func (s *Scheme) AddValidationFunc(srcType any, fn func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList) {
 	s.validationFuncs[reflect.TypeOf(srcType)] = fn
+}
+
+// AddFeatureGateInUseFunc registers an in-use detection function for srcType.
+func (s *Scheme) AddFeatureGateInUseFunc(srcType any, gates []string, fn func(op operation.Operation, oldObject interface{}) []string) {
+	s.featureGateInUseFuncs[reflect.TypeOf(srcType)] = featureGateInUseFunc{gates: slices.Clone(gates), inUse: fn}
+}
+
+// FeatureGates returns the feature gates registered for object's type.
+func (s *Scheme) FeatureGates(object any) []string {
+	if object == nil {
+		return nil
+	}
+	return slices.Clone(s.featureGateInUseFuncs[reflect.TypeOf(object)].gates)
+}
+
+// FeatureGatesInUse returns the feature gates in use on oldObject.
+func (s *Scheme) FeatureGatesInUse(oldObject any, subresources ...string) []string {
+	if oldObject == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(oldObject); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	entry, ok := s.featureGateInUseFuncs[reflect.TypeOf(oldObject)]
+	if !ok || entry.inUse == nil {
+		return nil
+	}
+	return entry.inUse(operation.Operation{Type: operation.Update, Request: operation.Request{Subresources: subresources}}, oldObject)
 }
 
 // Validate validates an object using the registered validation function.
