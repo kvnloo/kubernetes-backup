@@ -17,6 +17,7 @@ limitations under the License.
 package validators
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -33,7 +34,7 @@ func mustParseTag(t *testing.T, s string) codetags.Tag {
 	return tag
 }
 
-func TestFeatureGateRejectWrappers(t *testing.T) {
+func TestFeatureGateAndDropFieldRejectWrappers(t *testing.T) {
 	strPtr := &types.Type{Name: types.Name{Name: "*string"}, Kind: types.Pointer, Elem: types.String}
 	iface := &types.Type{Name: types.Name{Package: "p", Name: "I"}, Kind: types.Interface}
 	strct := &types.Type{
@@ -93,6 +94,39 @@ func TestFeatureGateRejectWrappers(t *testing.T) {
 		ctx:     fieldCtx(strct),
 		tags:    []string{"k8s:featureGate=GateA", "k8s:optional"},
 		wantErr: "non-pointer structs cannot use the \"k8s:featureGate\" tag",
+	}, {
+		name:    "dropField under subfield",
+		ctx:     fieldCtx(strctPtr),
+		tags:    []string{"k8s:subfield(sub)=+k8s:ifDisabled(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under +k8s:ifEnabled or +k8s:ifDisabled, not under +k8s:subfield",
+	}, {
+		name:    "dropField under alpha",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:alpha=+k8s:ifDisabled(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under +k8s:ifEnabled or +k8s:ifDisabled, not under +k8s:alpha",
+	}, {
+		name:    "dropField under ifMode",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:ifMode(x)=+k8s:ifDisabled(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under +k8s:ifEnabled or +k8s:ifDisabled, not under +k8s:ifMode",
+	}, {
+		name:    "dropField under ifDisabled and alpha",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:ifDisabled(GateA)=+k8s:alpha=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under +k8s:ifEnabled or +k8s:ifDisabled, not under +k8s:alpha",
+	}, {
+		name:    "bare dropField",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField must be used with +k8s:ifDisabled or +k8s:ifEnabled",
+	}, {
+		name: "featureGate with dropField when disabled",
+		ctx:  fieldCtx(strPtr),
+		tags: []string{"k8s:featureGate=GateA", "k8s:ifDisabled(GateA)=+k8s:dropField", "k8s:optional"},
+	}, {
+		name: "dropField under two conditions",
+		ctx:  fieldCtx(strPtr),
+		tags: []string{"k8s:ifEnabled(GateA)=+k8s:ifDisabled(GateB)=+k8s:dropField", "k8s:optional"},
 	}}
 
 	for _, tc := range cases {
@@ -109,11 +143,41 @@ func TestFeatureGateRejectWrappers(t *testing.T) {
 				return
 			}
 			if err == nil {
-				t.Fatalf("ExtractValidations accepted %v: gates=%v", tc.tags, vals.FeatureGates)
+				t.Fatalf("ExtractValidations accepted %v: gates=%v dropRules=%v", tc.tags, vals.FeatureGates, vals.DropFieldRules)
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("ExtractValidations error = %q, want it to contain %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestDropFieldConditionChain(t *testing.T) {
+	strPtr := &types.Type{Name: types.Name{Name: "*string"}, Kind: types.Pointer, Elem: types.String}
+	ctx := Context{Scope: ScopeField, Type: strPtr, Member: &types.Member{Name: "Field", Type: strPtr}}
+
+	vals, err := globalRegistry.ExtractValidations(ctx,
+		mustParseTag(t, "k8s:ifEnabled(GateA)=+k8s:ifDisabled(GateB)=+k8s:dropField"),
+		mustParseTag(t, "k8s:optional"))
+	if err != nil {
+		t.Fatalf("ExtractValidations: %v", err)
+	}
+	want := []DropFieldRule{{Options: []DropOption{{Option: "GateA", Enabled: true}, {Option: "GateB", Enabled: false}}}}
+	if !reflect.DeepEqual(vals.DropFieldRules, want) {
+		t.Fatalf("DropFieldRules = %+v, want %+v", vals.DropFieldRules, want)
+	}
+}
+
+func TestValidationsCarryDropFieldRules(t *testing.T) {
+	v := Validations{DropFieldRules: []DropFieldRule{{Options: []DropOption{{Option: "GateA"}}}}}
+	if v.Empty() {
+		t.Fatal("Empty() = true for a Validations holding only a drop rule")
+	}
+
+	c := v.Clone()
+	c.DropFieldRules[0] = DropFieldRule{}
+	c.DropFieldRules = append(c.DropFieldRules, DropFieldRule{})
+	if len(v.DropFieldRules) != 1 || len(v.DropFieldRules[0].Options) != 1 {
+		t.Fatalf("Clone() shares DropFieldRules with the original: %+v", v.DropFieldRules)
 	}
 }
