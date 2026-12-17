@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apiserver/pkg/features"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	validationmetrics "k8s.io/apiserver/pkg/validation"
+	"k8s.io/component-base/featuregate"
 	"k8s.io/klog/v2"
 )
 
@@ -63,6 +65,9 @@ type DeclarativeValidationStrategy interface {
 // Once a strategy opts-in this way, any generated declarative validation code is run automatically.
 type DeclarativeValidation struct {
 	*runtime.Scheme
+	// FeatureGate resolves +k8s:featureGate options not set explicitly.
+	// Defaults to utilfeature.DefaultFeatureGate when nil.
+	FeatureGate featuregate.FeatureGate
 }
 
 func (d DeclarativeValidation) ValidateDeclaratively(ctx context.Context, obj, oldObj runtime.Object, validationErrs field.ErrorList, opType operation.Type, config DeclarativeValidationConfig) field.ErrorList {
@@ -70,7 +75,7 @@ func (d DeclarativeValidation) ValidateDeclaratively(ctx context.Context, obj, o
 		validationErrs = append(validationErrs, field.InternalError(nil, fmt.Errorf("cannot validate declaratively without a scheme")))
 		return validationErrs
 	}
-	return ValidateDeclarativelyWithMigrationChecks(ctx, d.Scheme, obj, oldObj, validationErrs, opType, config)
+	return validateDeclarativelyWithMigrationChecks(ctx, d.Scheme, featureGateOrDefault(d.FeatureGate), obj, oldObj, validationErrs, opType, config)
 }
 
 func (d DeclarativeValidation) DeclarativeValidationConfig(ctx context.Context, obj, oldObj runtime.Object) DeclarativeValidationConfig {
@@ -86,7 +91,9 @@ type DeclarativeValidationConfig struct {
 	// mapping option name to whether it is enabled. Every option a resource's validation
 	// tags reference must be defined here; an option that is not defined is reported as an
 	// internal error rather than treated as disabled. Option names often correspond to
-	// feature gates.
+	// feature gates. Options for +k8s:featureGate tags are
+	// populated automatically from the gate registry and in-use detection. Values
+	// set here always win, including over in-use detection.
 	Options map[string]bool
 
 	// NormalizationRules are applied to field paths when comparing
@@ -108,6 +115,7 @@ type ValidationConfigOption struct {
 	OpType               operation.Type
 	ValidationIdentifier string
 	DeclarativeValidationConfig
+	featureGate featuregate.FeatureGate
 }
 
 // validateDeclaratively validates obj and oldObj against declarative
@@ -133,19 +141,100 @@ func validateDeclaratively(ctx context.Context, scheme *runtime.Scheme, obj, old
 		return field.ErrorList{field.InternalError(nil, fmt.Errorf("unexpected error converting to versioned type: %w", err))}
 	}
 	var versionedOldObj runtime.Object
-
 	switch o.OpType {
 	case operation.Create:
-		return scheme.Validate(ctx, o.Options, versionedObj, subresources...)
 	case operation.Update:
 		versionedOldObj, err = scheme.UnsafeConvertToVersion(oldObj, versionedGroupVersion)
 		if err != nil {
 			return field.ErrorList{field.InternalError(nil, fmt.Errorf("unexpected error converting to versioned type: %w", err))}
 		}
-		return scheme.ValidateUpdate(ctx, o.Options, versionedObj, versionedOldObj, subresources...)
 	default:
 		return field.ErrorList{field.InternalError(nil, fmt.Errorf("unknown operation type: %v", o.OpType))}
 	}
+
+	options, err := ResolveFeatureGateOptions(scheme, featureGateOrDefault(o.featureGate), versionedObj, versionedOldObj, subresources, o.Options)
+	if err != nil {
+		return field.ErrorList{field.InternalError(nil, err)}
+	}
+	if o.OpType == operation.Create {
+		return scheme.Validate(ctx, options, versionedObj, subresources...)
+	}
+	return scheme.ValidateUpdate(ctx, options, versionedObj, versionedOldObj, subresources...)
+}
+
+// ResolveFeatureGateOptions resolves the feature gate options for a request.
+// Precedence is explicit options, then gates in use on versionedOldObj, then
+// the gates registry. Status fields only count as in use for the status
+// subresource so status writers cannot unlock spec fields. Unknown gate names
+// return an error instead of panicking.
+func ResolveFeatureGateOptions(scheme *runtime.Scheme, gates featuregate.FeatureGate, versionedObj, versionedOldObj runtime.Object, subresources []string, explicit map[string]bool) (map[string]bool, error) {
+	var options map[string]bool
+	hasDisabled := false
+	ensureOptions := func() {
+		if options == nil {
+			options = maps.Clone(explicit)
+			if options == nil {
+				options = make(map[string]bool)
+			}
+		}
+	}
+	defaultGate := func(gate string) error {
+		if _, exists := explicit[gate]; exists {
+			return nil
+		}
+		ensureOptions()
+		if _, exists := options[gate]; exists {
+			return nil
+		}
+		enabled, err := featureGateEnabled(gates, gate)
+		if err != nil {
+			return err
+		}
+		options[gate] = enabled
+		if !enabled {
+			hasDisabled = true
+		}
+		return nil
+	}
+	for gate := range scheme.FeatureGates(versionedObj) {
+		if err := defaultGate(gate); err != nil {
+			return nil, err
+		}
+	}
+	if options == nil {
+		return explicit, nil
+	}
+	// Nothing to promote if no gate is disabled.
+	if !hasDisabled {
+		return options, nil
+	}
+	inUse := scheme.FeatureGatesInUse(versionedOldObj)
+	if len(subresources) == 1 && subresources[0] == "status" {
+		inUse = append(slices.Clip(inUse), scheme.FeatureGatesInUseInStatus(versionedOldObj)...)
+	}
+	for _, gate := range inUse {
+		if _, exists := explicit[gate]; !exists {
+			options[gate] = true
+		}
+	}
+	return options, nil
+}
+
+// featureGateEnabled wraps Enabled so unknown gates return an error instead of panicking.
+func featureGateEnabled(gates featuregate.FeatureGate, gate string) (enabled bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("feature gate %q is not registered: %v", gate, r)
+		}
+	}()
+	return gates.Enabled(featuregate.Feature(gate)), nil
+}
+
+func featureGateOrDefault(gates featuregate.FeatureGate) featuregate.FeatureGate {
+	if gates == nil {
+		return utilfeature.DefaultFeatureGate
+	}
+	return gates
 }
 
 func requestInfo(ctx context.Context, subresourceMapper GroupVersionKindProvider) (schema.GroupVersion, []string, error) {
@@ -389,6 +478,10 @@ func WithAllDeclarativeEnforcedForTest(ctx context.Context) context.Context {
 // For testing purposes, WithAllDeclarativeEnforcedForTest enforces all declarative validations regardless
 // of lifecycle and filters all covered handwritten validations.
 func ValidateDeclarativelyWithMigrationChecks(ctx context.Context, scheme *runtime.Scheme, obj, oldObj runtime.Object, errs field.ErrorList, opType operation.Type, config DeclarativeValidationConfig) field.ErrorList {
+	return validateDeclarativelyWithMigrationChecks(ctx, scheme, utilfeature.DefaultFeatureGate, obj, oldObj, errs, opType, config)
+}
+
+func validateDeclarativelyWithMigrationChecks(ctx context.Context, scheme *runtime.Scheme, gates featuregate.FeatureGate, obj, oldObj runtime.Object, errs field.ErrorList, opType operation.Type, config DeclarativeValidationConfig) field.ErrorList {
 	// These errors must be errors returned by the handwritten validation.
 	errs = errs.MarkFromImperative()
 	validationIdentifier, err := metricIdentifier(ctx, scheme, obj, opType)
@@ -401,6 +494,7 @@ func ValidateDeclarativelyWithMigrationChecks(ctx context.Context, scheme *runti
 		OpType:                      opType,
 		ValidationIdentifier:        validationIdentifier,
 		DeclarativeValidationConfig: config,
+		featureGate:                 gates,
 	}
 
 	declarativeErrs := runDeclarativeValidationWithRecover(ctx, scheme, obj, oldObj, cfg)
