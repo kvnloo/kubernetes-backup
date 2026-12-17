@@ -75,7 +75,8 @@ func (fgtv *featureGateTagValidator) Docs() TagDoc {
 		Description: "Declares that a field is guarded by a feature gate. A gate is in use when any field " +
 			"declaring it is set in the stored object; while a gate is in use its option is treated as enabled " +
 			"for the whole request, so +k8s:ifDisabled(<gate>) validations do not reject data that was already " +
-			"accepted. A field with this tag must also carry +k8s:ifDisabled(<gate>)=+k8s:forbidden for the same gate; the linter enforces this. The tag cannot " +
+			"accepted. A field with this tag must also carry +k8s:ifDisabled(<gate>)=+k8s:forbidden or " +
+			"+k8s:ifDisabled(<gate>)=+k8s:dropField for the same gate; the linter enforces this. The tag cannot " +
 			"be nested in another tag, and the field must be a pointer, slice, map or builtin.",
 		Payloads: []TagPayloadDoc{{
 			Description: "<gate-name>",

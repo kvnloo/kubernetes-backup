@@ -57,7 +57,13 @@ type featureGateInUseFunc struct {
 type Scheme struct {
 	validationFuncs       map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
 	featureGateInUseFuncs map[reflect.Type]featureGateInUseFunc
+	dropFieldInfoByType   map[reflect.Type]dropFieldInfo
 	registrationErrors    field.ErrorList
+}
+
+type dropFieldInfo struct {
+	options []string
+	drop    func(op operation.Operation, object interface{}) bool
 }
 
 // New creates a new Scheme.
@@ -115,6 +121,51 @@ func (s *Scheme) featureGatesInUse(oldObject any, pick func(featureGateInUseFunc
 	}
 	inUse := fn(oldObject)
 	return inUse
+}
+
+// AddDropFieldFuncs registers drop options and the drop function for srcType.
+func (s *Scheme) AddDropFieldFuncs(srcType any, options []string, drop func(op operation.Operation, object interface{}) bool) {
+	if s.dropFieldInfoByType == nil {
+		s.dropFieldInfoByType = map[reflect.Type]dropFieldInfo{}
+	}
+	s.dropFieldInfoByType[reflect.TypeOf(srcType)] = dropFieldInfo{options: slices.Clone(options), drop: drop}
+}
+
+// DropFieldOptions returns the drop options registered for object's type.
+func (s *Scheme) DropFieldOptions(object any) []string {
+	if object == nil {
+		return nil
+	}
+	return slices.Clone(s.dropFieldInfoByType[reflect.TypeOf(object)].options)
+}
+
+// DropDisabledFields runs object's drop function with resolved op.Options.
+func (s *Scheme) DropDisabledFields(op operation.Operation, object any) bool {
+	if info, ok := s.dropFieldInfoByType[reflect.TypeOf(object)]; ok && info.drop != nil {
+		return info.drop(op, object)
+	}
+	return false
+}
+
+// ResolveOptions resolves feature gate options assuming all gates are off,
+// enabling gates already in use on oldObject (matching the REST layer).
+func (s *Scheme) ResolveOptions(object, oldObject any, subresources ...string) map[string]bool {
+	opts := map[string]bool{}
+	for _, gate := range s.FeatureGates(object) {
+		opts[gate] = false
+	}
+	for _, option := range s.DropFieldOptions(object) {
+		opts[option] = false
+	}
+	for _, gate := range s.FeatureGatesInUse(oldObject) {
+		opts[gate] = true
+	}
+	if len(subresources) == 1 && subresources[0] == "status" {
+		for _, gate := range s.FeatureGatesInUseInStatus(oldObject) {
+			opts[gate] = true
+		}
+	}
+	return opts
 }
 
 // Validate validates an object using the registered validation function.

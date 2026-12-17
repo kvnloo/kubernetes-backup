@@ -131,6 +131,12 @@ func (reg *registry) ExtractValidations(context Context, tags ...codetags.Tag) (
 		return Validations{}, err
 	}
 
+	for _, rule := range validations.DropFieldRules {
+		if len(rule.Options) == 0 {
+			return Validations{}, fmt.Errorf("+%s must be used with +%s or +%s", reg.prefix+dropFieldTagName, reg.prefix+ifDisabledTag, reg.prefix+ifEnabledTag)
+		}
+	}
+
 	return validations, nil
 }
 
@@ -165,13 +171,26 @@ func (reg *registry) ExtractTagValidations(context Context, tags ...codetags.Tag
 	return accumulatedValidations, nil
 }
 
-// checkNestedDeclarations rejects featureGate under any wrapper tag. Checked on
-// the raw tag chain because some wrappers (like ifMode) discard declarations.
+// checkNestedDeclarations rejects featureGate under any wrapper and dropField
+// under wrappers other than ifEnabled/ifDisabled. Checked on the raw tag chain
+// because some wrappers (like ifMode) discard non-function results.
 func (reg *registry) checkNestedDeclarations(tag codetags.Tag) error {
 	featureGate := reg.prefix + featureGateTagName
+	dropField := reg.prefix + dropFieldTagName
+	ifEnabled, ifDisabled := reg.prefix+ifEnabledTag, reg.prefix+ifDisabledTag
+
+	notCondition := ""
 	for outer := tag; outer.ValueType == codetags.ValueTypeTag && outer.ValueTag != nil; outer = *outer.ValueTag {
-		if outer.ValueTag.Name == featureGate {
+		if notCondition == "" && outer.Name != ifEnabled && outer.Name != ifDisabled {
+			notCondition = outer.Name
+		}
+		switch outer.ValueTag.Name {
+		case featureGate:
 			return fmt.Errorf("+%s cannot be nested under +%s", featureGate, outer.Name)
+		case dropField:
+			if notCondition != "" {
+				return fmt.Errorf("+%s can only be nested directly under +%s or +%s, not under +%s", dropField, ifEnabled, ifDisabled, notCondition)
+			}
 		}
 	}
 	return nil

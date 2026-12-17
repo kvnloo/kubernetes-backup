@@ -470,16 +470,17 @@ func fieldGateRule(tagPrefix string, check func(g gateTags) []string) lintRule {
 	}
 }
 
-// featureGateNeedsEnforcement requires a forbid rule while a gate is off
+// featureGateNeedsEnforcement requires a forbid or drop rule while a gate is off
 // so the field cannot be set and unlock other fields behind the same gate.
 func featureGateNeedsEnforcement(tagPrefix string) lintRule {
 	return fieldGateRule(tagPrefix, func(g gateTags) []string {
 		var msgs []string
 		for _, gate := range g.gates {
-			if g.has("forbidden", gateCondition{option: gate}) {
+			off := gateCondition{option: gate}
+			if g.has("forbidden", off) || g.has("dropField", off) {
 				continue
 			}
-			msgs = append(msgs, fmt.Sprintf("+%[1]sfeatureGate=%[2]s requires +%[1]sifDisabled(%[2]s)=+%[1]sforbidden on the same field", tagPrefix, gate))
+			msgs = append(msgs, fmt.Sprintf("+%[1]sfeatureGate=%[2]s requires +%[1]sifDisabled(%[2]s)=+%[1]sforbidden or +%[1]sifDisabled(%[2]s)=+%[1]sdropField on the same field", tagPrefix, gate))
 		}
 		return msgs
 	})
@@ -500,6 +501,40 @@ func featureGateNotRequired(tagPrefix string) lintRule {
 	})
 }
 
+// forbiddenAndDropField rejects both under one condition since drop runs first.
+func forbiddenAndDropField(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		for _, drop := range g.leaves {
+			if drop.name != "dropField" || len(drop.conditions) == 0 || !g.has("forbidden", drop.conditions...) {
+				continue
+			}
+			forbidden := gatedLeaf{name: "forbidden", conditions: drop.conditions}
+			msgs = append(msgs, fmt.Sprintf("%s never fires: %s clears the field first", g.render(forbidden), g.render(drop)))
+		}
+		return msgs
+	})
+}
+
+// dropFieldNeedsFeatureGate requires +k8s:featureGate on ifDisabled drop fields
+// so existing values are kept after a rollback. ifEnabled drops are exempt.
+func dropFieldNeedsFeatureGate(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		for _, drop := range g.leaves {
+			if drop.name != "dropField" {
+				continue
+			}
+			for _, c := range drop.conditions {
+				if !c.enabled && !slices.Contains(g.gates, c.option) {
+					msgs = append(msgs, fmt.Sprintf("%s requires +%sfeatureGate=%s on the same field", g.render(drop), tagPrefix, c.option))
+				}
+			}
+		}
+		return msgs
+	})
+}
+
 // featureGateNotImmutable rejects ifDisabled(G)=immutable because an existing
 // value turns G on, so the rule never sees an old value.
 func featureGateNotImmutable(tagPrefix string) lintRule {
@@ -514,6 +549,18 @@ func featureGateNotImmutable(tagPrefix string) lintRule {
 	})
 }
 
+func featureGateNotDroppedWhenEnabled(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		for _, gate := range g.gates {
+			for _, l := range g.under("dropField", gateCondition{option: gate, enabled: true}) {
+				msgs = append(msgs, fmt.Sprintf("%s contradicts +%sfeatureGate=%s: the field would be cleared whenever its own gate is enabled", g.render(l), tagPrefix, gate))
+			}
+		}
+		return msgs
+	})
+}
+
 func lintRules(extractor validators.ValidationExtractor, tagPrefix string) []lintRule {
 	return []lintRule{
 		alphaBetaPrefix(tagPrefix),
@@ -522,6 +569,9 @@ func lintRules(extractor validators.ValidationExtractor, tagPrefix string) []lin
 		nonPointerStructRequiredness(extractor, tagPrefix),
 		featureGateNeedsEnforcement(tagPrefix),
 		featureGateNotRequired(tagPrefix),
+		forbiddenAndDropField(tagPrefix),
+		dropFieldNeedsFeatureGate(tagPrefix),
 		featureGateNotImmutable(tagPrefix),
+		featureGateNotDroppedWhenEnabled(tagPrefix),
 	}
 }

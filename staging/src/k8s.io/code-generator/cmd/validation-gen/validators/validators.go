@@ -355,6 +355,20 @@ type Validations struct {
 
 	// FeatureGates records the feature gates guarding a field for in-use detection.
 	FeatureGates []string
+
+	// DropFieldRules records +k8s:dropField rules for the field-dropping generator.
+	DropFieldRules []DropFieldRule
+}
+
+// DropOption is an option condition gating a +k8s:dropField rule.
+type DropOption struct {
+	Option  string
+	Enabled bool
+}
+
+// DropFieldRule records a +k8s:dropField rule and its gating options.
+type DropFieldRule struct {
+	Options []DropOption
 }
 
 func (v *Validations) Empty() bool {
@@ -362,7 +376,8 @@ func (v *Validations) Empty() bool {
 		!v.OpaqueType &&
 		!v.OpaqueKeyType &&
 		!v.OpaqueValType &&
-		len(v.FeatureGates) == 0
+		len(v.FeatureGates) == 0 &&
+		len(v.DropFieldRules) == 0
 }
 
 func (v *Validations) HasEmitable() bool {
@@ -398,6 +413,7 @@ func (v *Validations) Add(o Validations) {
 			v.FeatureGates = append(v.FeatureGates, gate)
 		}
 	}
+	v.DropFieldRules = append(v.DropFieldRules, o.DropFieldRules...)
 }
 
 // Clone returns a copy of v with new slices for its slice fields.
@@ -421,6 +437,9 @@ func (v Validations) Clone() Validations {
 	}
 	if v.FeatureGates != nil {
 		res.FeatureGates = slices.Clone(v.FeatureGates)
+	}
+	if v.DropFieldRules != nil {
+		res.DropFieldRules = slices.Clone(v.DropFieldRules)
 	}
 	return res
 }
