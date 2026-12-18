@@ -1049,10 +1049,10 @@ func BenchmarkGetReplicaSetsForDeployment(b *testing.B) {
 			_, ctx := ktesting.NewTestContext(b)
 			f := newFixture(b)
 			var target *apps.Deployment
-			for i := 0; i < deployments; i++ {
+			for i := range deployments {
 				d := newDeployment(fmt.Sprintf("d%d", i), 1, nil, nil, nil, map[string]string{"app": fmt.Sprintf("d%d", i)})
 				f.dLister = append(f.dLister, d)
-				for r := 0; r < 11; r++ {
+				for r := range 11 {
 					f.rsLister = append(f.rsLister, newReplicaSet(d, fmt.Sprintf("d%d-rs%d", i, r), 1))
 				}
 				if i == deployments/2 {

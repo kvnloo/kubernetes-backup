@@ -1825,7 +1825,7 @@ func TestFilterReplicaSetsByOwner(t *testing.T) {
 		return rs
 	}
 	controllerRef := func(name string, uid types.UID) *metav1.OwnerReference {
-		return &metav1.OwnerReference{Kind: "Deployment", Name: name, UID: uid, Controller: ptr.To(true)}
+		return &metav1.OwnerReference{Kind: "Deployment", Name: name, UID: uid, Controller: new(true)}
 	}
 	all := []*apps.ReplicaSet{
 		newRS("owned", "ns1", controllerRef("owner", "abc")),
@@ -1857,6 +1857,9 @@ func TestFilterReplicaSetsByOwner(t *testing.T) {
 	want := sets.New("owned", "orphan", "not-controller")
 	if !gotNames.Equal(want) {
 		t.Errorf("FilterReplicaSetsByOwner() = %v, want %v", sets.List(gotNames), sets.List(want))
+	}
+	if len(got) != gotNames.Len() {
+		t.Errorf("FilterReplicaSetsByOwner() returned %d ReplicaSets for %d names, want no duplicates", len(got), gotNames.Len())
 	}
 	if _, err := FilterReplicaSetsByOwner(informer.GetIndexer(), &metav1.ObjectMeta{Namespace: "ns1", Name: "owner"}, "Deployment"); err == nil {
 		t.Errorf("FilterReplicaSetsByOwner() with no owner UID: want error")

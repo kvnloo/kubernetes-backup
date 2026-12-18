@@ -1225,6 +1225,11 @@ func FilterPodsByOwner(podIndexer cache.Indexer, owner *metav1.ObjectMeta, owner
 	return result, nil
 }
 
+// replicaSetOwnerLookup holds the ReplicaSet controller index keys to read together in one Index call.
+type replicaSetOwnerLookup struct {
+	keys []string
+}
+
 // AddReplicaSetControllerIndexer adds an indexer for ReplicaSet's controllerRef to the given ReplicaSetInformer.
 // It uses the same keys as AddPodControllerIndexer, so owned and orphaned ReplicaSets can be found without listing the namespace.
 func AddReplicaSetControllerIndexer(rsInformer cache.SharedIndexInformer) error {
@@ -1233,38 +1238,39 @@ func AddReplicaSetControllerIndexer(rsInformer cache.SharedIndexInformer) error 
 	}
 	return rsInformer.AddIndexers(cache.Indexers{
 		ReplicaSetControllerIndex: func(obj interface{}) ([]string, error) {
-			rs, ok := obj.(*apps.ReplicaSet)
-			if !ok {
-				return nil, nil
+			switch o := obj.(type) {
+			case *apps.ReplicaSet:
+				return []string{PodControllerIndexKey(o.Namespace, metav1.GetControllerOf(o))}, nil
+			case replicaSetOwnerLookup:
+				return o.keys, nil
 			}
-			return []string{PodControllerIndexKey(rs.Namespace, metav1.GetControllerOf(rs))}, nil
+			return nil, nil
 		},
 	})
 }
 
 // FilterReplicaSetsByOwner gets the ReplicaSets managed by an owner, plus the orphaned ReplicaSets in the owner's namespace.
+// Both sets are read from one consistent snapshot of the indexer, without duplicates.
 func FilterReplicaSetsByOwner(rsIndexer cache.Indexer, owner *metav1.ObjectMeta, ownerKind string) ([]*apps.ReplicaSet, error) {
 	if len(owner.Namespace) == 0 || len(owner.Name) == 0 || len(owner.UID) == 0 || len(ownerKind) == 0 {
 		return nil, fmt.Errorf("owner namespace, name, uid and kind are required")
 	}
-	keys := []string{
+	lookup := replicaSetOwnerLookup{keys: []string{
 		PodControllerIndexKey(owner.Namespace, &metav1.OwnerReference{Name: owner.Name, Kind: ownerKind, UID: owner.UID}),
 		PodControllerIndexKey(owner.Namespace, nil),
+	}}
+	objs, err := rsIndexer.Index(ReplicaSetControllerIndex, lookup)
+	if err != nil {
+		return nil, err
 	}
-	result := []*apps.ReplicaSet{}
-	for _, key := range keys {
-		objs, err := rsIndexer.ByIndex(ReplicaSetControllerIndex, key)
-		if err != nil {
-			return nil, err
+	result := make([]*apps.ReplicaSet, 0, len(objs))
+	for _, obj := range objs {
+		rs, ok := obj.(*apps.ReplicaSet)
+		if !ok {
+			utilruntime.HandleError(fmt.Errorf("unexpected object type in ReplicaSet indexer: %v", obj))
+			continue
 		}
-		for _, obj := range objs {
-			rs, ok := obj.(*apps.ReplicaSet)
-			if !ok {
-				utilruntime.HandleError(fmt.Errorf("unexpected object type in ReplicaSet indexer: %v", obj))
-				continue
-			}
-			result = append(result, rs)
-		}
+		result = append(result, rs)
 	}
 	return result, nil
 }
