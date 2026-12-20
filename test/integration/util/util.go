@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -138,6 +139,14 @@ func CreateResourceClaimController(ctx context.Context, tb testutils.TB, clientS
 // for it. The informer factory needs to be started before invoking that
 // function.
 func CreateGCController(ctx context.Context, tb testutils.TB, restConfig restclient.Config, informerSet informers.SharedInformerFactory) func() {
+	startGC, _ := CreateGCControllerWithWait(ctx, tb, restConfig, informerSet)
+	return startGC
+}
+
+// CreateGCControllerWithWait is like CreateGCController, but also returns a
+// function that blocks until the goroutines started by the run function have
+// returned after ctx is canceled.
+func CreateGCControllerWithWait(ctx context.Context, tb testutils.TB, restConfig restclient.Config, informerSet informers.SharedInformerFactory) (func(), func()) {
 	restclient.AddUserAgent(&restConfig, "gc-controller")
 	clientSet := clientset.NewForConfigOrDie(&restConfig)
 	metadataClient, err := metadata.NewForConfig(&restConfig)
@@ -161,15 +170,22 @@ func CreateGCController(ctx context.Context, tb testutils.TB, restConfig restcli
 	if err != nil {
 		tb.Fatalf("Failed creating garbage collector")
 	}
+	var wg sync.WaitGroup
 	startGC := func() {
 		syncPeriod := 5 * time.Second
-		go wait.Until(func() {
-			restMapper.Reset()
-		}, syncPeriod, ctx.Done())
-		go gc.Run(ctx, 1, syncPeriod)
-		go gc.Sync(ctx, clientSet.Discovery(), syncPeriod)
+		wg.Go(func() {
+			wait.Until(func() {
+				restMapper.Reset()
+			}, syncPeriod, ctx.Done())
+		})
+		wg.Go(func() {
+			gc.Run(ctx, 1, syncPeriod)
+		})
+		wg.Go(func() {
+			gc.Sync(ctx, clientSet.Discovery(), syncPeriod)
+		})
 	}
-	return startGC
+	return startGC, wg.Wait
 }
 
 // CleanupNodes cleans all nodes which were created during integration test
