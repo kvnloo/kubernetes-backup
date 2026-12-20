@@ -24,10 +24,13 @@ import (
 	v1 "k8s.io/api/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	kubeletconfig "k8s.io/kubelet/config/v1beta1"
+	"k8s.io/utils/ptr"
 
+	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
 	"k8s.io/kubernetes/cmd/kubeadm/app/cmd/phases/workflow"
 	"k8s.io/kubernetes/cmd/kubeadm/app/componentconfigs"
 	"k8s.io/kubernetes/cmd/kubeadm/app/constants"
+	kubeletphase "k8s.io/kubernetes/cmd/kubeadm/app/phases/kubelet"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/apiclient"
 	dryrunutil "k8s.io/kubernetes/cmd/kubeadm/app/util/dryrun"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
@@ -68,16 +71,16 @@ func runWaitControlPlanePhase(c workflow.RunData) error {
 		return errors.Wrap(err, "error creating waiter")
 	}
 
+	kubeletConfigTyped, err := getPatchedKubeletConfig(&data.Cfg().ClusterConfiguration, data.PatchesDir())
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("[wait-control-plane] Waiting for the kubelet to boot up the control plane as static Pods"+
 		" from directory %q\n",
 		data.ManifestDir())
 
 	waiter.SetTimeout(data.Cfg().Timeouts.KubeletHealthCheck.Duration)
-	kubeletConfig := data.Cfg().ClusterConfiguration.ComponentConfigs[componentconfigs.KubeletGroup].Get()
-	kubeletConfigTyped, ok := kubeletConfig.(*kubeletconfig.KubeletConfiguration)
-	if !ok {
-		return errors.New("could not convert the KubeletConfiguration to a typed object")
-	}
 	if err := waiter.WaitForKubelet(kubeletConfigTyped.HealthzBindAddress, *kubeletConfigTyped.HealthzPort); err != nil {
 		apiclient.PrintKubeletErrorHelpScreen(data.OutputWriter())
 		return errors.Wrap(err, "failed while waiting for the kubelet to start")
@@ -99,8 +102,40 @@ func runWaitControlPlanePhase(c workflow.RunData) error {
 	return nil
 }
 
+// getPatchedKubeletConfig returns the KubeletConfiguration with the "kubeletconfiguration" patches from
+// patchesDir applied, so that the kubelet health check uses the same healthz address and port as the
+// config.yaml that the kubelet-start phase wrote to disk. The patches are applied to a copy, because
+// the upload-config phase later stores this KubeletConfiguration in the cluster-wide kubelet-config
+// ConfigMap, and node-specific patches must not leak into it.
+func getPatchedKubeletConfig(cfg *kubeadmapi.ClusterConfiguration, patchesDir string) (*kubeletconfig.KubeletConfiguration, error) {
+	kubeletCfg, ok := cfg.ComponentConfigs[componentconfigs.KubeletGroup]
+	if !ok {
+		return nil, errors.New("no kubelet component config found")
+	}
+	localKubeletCfg := kubeletCfg.DeepCopy()
+	if len(patchesDir) != 0 {
+		localCfg := &kubeadmapi.ClusterConfiguration{
+			ComponentConfigs: kubeadmapi.ComponentConfigMap{componentconfigs.KubeletGroup: localKubeletCfg},
+		}
+		if err := kubeletphase.ApplyPatchesToConfig(localCfg, patchesDir); err != nil {
+			return nil, errors.Wrapf(err, "could not determine the kubelet healthz endpoint from the patches in %q", patchesDir)
+		}
+	}
+	kubeletConfigTyped, ok := localKubeletCfg.Get().(*kubeletconfig.KubeletConfiguration)
+	if !ok {
+		return nil, errors.New("could not convert the KubeletConfiguration to a typed object")
+	}
+	// kubeadm decodes without the kubelet's defaulting, so a JSON patch that replaces the port with
+	// null leaves it nil here, while the kubelet itself serves /healthz on its default port.
+	if kubeletConfigTyped.HealthzPort == nil {
+		kubeletConfigTyped.HealthzPort = ptr.To[int32](constants.KubeletHealthzPort)
+	}
+	return kubeletConfigTyped, nil
+}
+
 // newControlPlaneWaiter returns a new waiter that is used to wait on the control plane to boot up.
-func newControlPlaneWaiter(dryRun bool, timeout time.Duration, client clientset.Interface, out io.Writer) (apiclient.Waiter, error) {
+// It is a variable so that unit tests can replace it.
+var newControlPlaneWaiter = func(dryRun bool, timeout time.Duration, client clientset.Interface, out io.Writer) (apiclient.Waiter, error) {
 	if dryRun {
 		return dryrunutil.NewWaiter(), nil
 	}
