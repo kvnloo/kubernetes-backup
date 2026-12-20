@@ -1698,13 +1698,16 @@ function prepare-kube-proxy-manifest-variables {
         conntrack_module="nf_conntrack_ipv4"
       fi
 
-      # Preload br_netfilter alongside the IPVS modules so the first -m physdev
-      # rule added by kube-proxy does not trigger a modprobe under nf_tables
-      # commit_mutex while CNI holds RTNL (https://issues.k8s.io/145109).
-      if ! sudo modprobe -a ip_vs ip_vs_rr ip_vs_wrr ip_vs_sh "${conntrack_module}" br_netfilter; then
+      if ! sudo modprobe -a ip_vs ip_vs_rr ip_vs_wrr ip_vs_sh "${conntrack_module}"; then
         # If IPVS modules are not present, make sure the node does not come up as
         # healthy.
         exit 1
+      fi
+      # Best-effort preload of br_netfilter so the first -m physdev rule added by
+      # kube-proxy does not trigger a modprobe under nf_tables commit_mutex while
+      # CNI holds RTNL (https://issues.k8s.io/145109).
+      if ! sudo modprobe br_netfilter; then
+        echo "WARNING: failed to preload br_netfilter, see https://issues.k8s.io/145109"
       fi
       params+=" --proxy-mode=ipvs --ipvs-sync-period=1m --ipvs-min-sync-period=10s"
       ;;
