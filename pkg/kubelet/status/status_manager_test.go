@@ -2297,6 +2297,46 @@ func TestSyncBatchCleanupVersions(t *testing.T) {
 	}
 }
 
+func TestSyncBatchDoesNotModifyGetPodStatusResult(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		t.Run(fmt.Sprintf("all=%t", all), func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+
+			pod := getTestPod()
+			client := fake.NewClientset(pod)
+			syncer := newTestManager(client)
+
+			syncer.SetPodStatus(logger, pod, v1.PodStatus{
+				Phase: v1.PodFailed,
+				Conditions: []v1.PodCondition{{
+					Type:   v1.DisruptionTarget,
+					Status: v1.ConditionTrue,
+				}},
+			})
+
+			// Read status and make a copy to compare to after update
+			status, ok := syncer.GetPodStatus(pod.UID)
+			require.True(t, ok)
+			expected := status.DeepCopy()
+
+			updatedPod := pod.DeepCopy()
+			updatedPod.Status = v1.PodStatus{
+				Phase: v1.PodRunning,
+				Conditions: []v1.PodCondition{{
+					Type:               v1.DisruptionTarget,
+					Status:             v1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(time.Now().Add(time.Minute)),
+				}},
+			}
+			_, err := client.CoreV1().Pods(updatedPod.Namespace).UpdateStatus(ctx, updatedPod, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			require.Equal(t, 1, syncer.syncBatch(ctx, all))
+			require.Equal(t, *expected, status, "syncBatch must not change GetPodStatus result")
+		})
+	}
+}
+
 func TestReconcilePodStatus(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	testPod := getTestPod()
