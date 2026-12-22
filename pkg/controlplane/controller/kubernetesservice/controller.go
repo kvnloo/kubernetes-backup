@@ -84,29 +84,29 @@ func New(config Config, client kubernetes.Interface, serviceInformer v1informers
 
 // Start begins the core controller loops that must exist for bootstrapping
 // a cluster.
-func (c *Controller) Start(stopCh <-chan struct{}) {
-	if !cache.WaitForCacheSync(stopCh, c.serviceSynced) {
+func (c *Controller) Start(ctx context.Context) {
+	if !cache.WaitForCacheSync(ctx.Done(), c.serviceSynced) {
 		runtime.HandleError(fmt.Errorf("timed out waiting for caches to sync"))
 		return
 	}
 	// Reconcile during first run removing itself until server is ready.
 	endpointPorts := createEndpointPortSpec(c.PublicServicePort, "https")
-	if err := c.EndpointReconciler.RemoveEndpoints(kubernetesServiceName, c.PublicIP, endpointPorts); err == nil {
+	if err := c.EndpointReconciler.RemoveEndpoints(ctx, kubernetesServiceName, c.PublicIP, endpointPorts); err == nil {
 		klog.Error("Found stale data, removed previous endpoints on kubernetes service, apiserver didn't exit successfully previously")
 	} else if !storage.IsNotFound(err) {
 		klog.Errorf("Error removing old endpoints from kubernetes service: %v", err)
 	}
 
-	localStopCh := make(chan struct{})
+	runCtx, cancel := context.WithCancel(ctx)
 	go func() {
-		defer close(localStopCh)
+		defer cancel()
 		select {
-		case <-stopCh: // from Start
+		case <-ctx.Done(): // from Start
 		case <-c.stopCh: // from Stop
 		}
 	}()
 
-	go c.Run(localStopCh)
+	go c.Run(runCtx)
 }
 
 // Stop cleans up this API Servers endpoint reconciliation leases so another master can take over more quickly.
@@ -127,7 +127,8 @@ func (c *Controller) Stop() {
 		defer close(finishedReconciling)
 		klog.Infof("Shutting down kubernetes service endpoint reconciler")
 		c.EndpointReconciler.StopReconciling()
-		if err := c.EndpointReconciler.RemoveEndpoints(kubernetesServiceName, c.PublicIP, endpointPorts); err != nil {
+		// Lease removal must still work after the reconciliation context is canceled.
+		if err := c.EndpointReconciler.RemoveEndpoints(context.Background(), kubernetesServiceName, c.PublicIP, endpointPorts); err != nil {
 			klog.Errorf("Unable to remove endpoints from kubernetes service: %v", err)
 		}
 		c.EndpointReconciler.Destroy()
@@ -143,9 +144,8 @@ func (c *Controller) Stop() {
 }
 
 // Run periodically updates the kubernetes service
-func (c *Controller) Run(ch <-chan struct{}) {
+func (c *Controller) Run(ctx context.Context) {
 	// wait until process is ready
-	ctx := wait.ContextForChannel(ch)
 	err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
 		var code int
 		c.client.CoreV1().RESTClient().Get().AbsPath("/readyz").Do(context.TODO()).StatusCode(&code)
@@ -155,25 +155,25 @@ func (c *Controller) Run(ch <-chan struct{}) {
 		return
 	}
 
-	wait.NonSlidingUntil(func() {
+	wait.NonSlidingUntilWithContext(ctx, func(ctx context.Context) {
 		// Service definition is not reconciled after first
 		// run, ports and type will be corrected only during
 		// start.
-		if err := c.UpdateKubernetesService(false); err != nil {
+		if err := c.UpdateKubernetesService(ctx, false); err != nil {
 			runtime.HandleError(fmt.Errorf("unable to sync kubernetes service: %v", err))
 		}
-	}, c.EndpointInterval, ch)
+	}, c.EndpointInterval)
 }
 
 // UpdateKubernetesService attempts to update the default Kube service.
-func (c *Controller) UpdateKubernetesService(reconcile bool) error {
+func (c *Controller) UpdateKubernetesService(ctx context.Context, reconcile bool) error {
 	// Update service & endpoint records.
 	servicePorts, serviceType := createPortAndServiceSpec(c.ServicePort, c.PublicServicePort, c.KubernetesServiceNodePort, "https")
 	if err := c.CreateOrUpdateMasterServiceIfNeeded(kubernetesServiceName, c.ServiceIP, servicePorts, serviceType, reconcile); err != nil {
 		return err
 	}
 	endpointPorts := createEndpointPortSpec(c.PublicServicePort, "https")
-	if err := c.EndpointReconciler.ReconcileEndpoints(kubernetesServiceName, c.PublicIP, endpointPorts, reconcile); err != nil {
+	if err := c.EndpointReconciler.ReconcileEndpoints(ctx, kubernetesServiceName, c.PublicIP, endpointPorts, reconcile); err != nil {
 		return err
 	}
 	return nil
