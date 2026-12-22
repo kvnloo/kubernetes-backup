@@ -2610,6 +2610,13 @@ func TestSchedulerCache_UpdateSnapshot(t *testing.T) {
 			}
 		}
 	}
+	removeNodeAgain := func(i int) operation {
+		return func(t *testing.T) {
+			if err := cache.RemoveNode(logger, nodes[i]); err == nil {
+				t.Errorf("expected removing already removed node %s to return an error", nodes[i].Name)
+			}
+		}
+	}
 	updateNode := func(i int) operation {
 		return func(t *testing.T) {
 			cache.UpdateNode(logger, nodes[i], updatedNodes[i])
@@ -3065,6 +3072,31 @@ func TestSchedulerCache_UpdateSnapshot(t *testing.T) {
 				removeNode(0), updateNode(0), updateSnapshot(),
 			},
 			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Updating a live node does not double-count PVC ref counts",
+			operations: []operation{
+				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(), updateNode(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Adding a live node again does not double-count PVC ref counts",
+			operations: []operation{
+				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(), addNode(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Removing an already removed node does not double-decrement PVC ref counts",
+			operations: []operation{
+				addNode(0), addNode(1), addPodWithPVC(0, 0, 0), addPodWithPVC(1, 1, 0), updateSnapshot(),
+				removeNode(0), updateSnapshot(), removeNodeAgain(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[1]},
 			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
 		},
 		{
