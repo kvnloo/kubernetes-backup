@@ -191,7 +191,7 @@ func newNodeData(cmd *cobra.Command, nodeOptions *nodeOptions, out io.Writer) (*
 	// If dry running creates a temporary directory for saving kubeadm generated files.
 	dryRunDir := ""
 	if *dryRun {
-		if dryRunDir, err = constants.GetDryRunDir(constants.EnvVarUpgradeDryRunDir, "kubeadm-upgrade-node-dryrun", klog.Warningf); err != nil {
+		if dryRunDir, _, err = constants.GetDryRunDir(constants.EnvVarUpgradeDryRunDir, "kubeadm-upgrade-node-dryrun", klog.Warningf); err != nil {
 			return nil, errors.Wrap(err, "could not create a temporary directory on dryrun")
 		}
 	}

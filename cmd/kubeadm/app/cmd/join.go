@@ -468,7 +468,7 @@ func newJoinData(cmd *cobra.Command, args []string, opt *joinOptions, out io.Wri
 	// If dry running creates a temporary directory for saving kubeadm generated files.
 	dryRunDir := ""
 	if opt.dryRun || cfg.DryRun {
-		if dryRunDir, err = kubeadmconstants.GetDryRunDir(kubeadmconstants.EnvVarJoinDryRunDir, "kubeadm-join-dryrun", klog.Warningf); err != nil {
+		if dryRunDir, _, err = kubeadmconstants.GetDryRunDir(kubeadmconstants.EnvVarJoinDryRunDir, "kubeadm-join-dryrun", klog.Warningf); err != nil {
 			return nil, errors.Wrap(err, "could not create a temporary directory on dryrun")
 		}
 	}

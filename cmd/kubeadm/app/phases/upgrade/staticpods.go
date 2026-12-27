@@ -686,12 +686,12 @@ func PerformStaticPodUpgrade(client clientset.Interface, waiter apiclient.Waiter
 
 // DryRunStaticPodUpgrade fakes an upgrade of the control plane
 func DryRunStaticPodUpgrade(patchesDir string, internalcfg *kubeadmapi.InitConfiguration, etcdUpgrade bool) error {
-	dryRunManifestDir, err := constants.GetDryRunDir(constants.EnvVarUpgradeDryRunDir, "kubeadm-upgrade-dryrun", klog.Warningf)
+	dryRunManifestDir, cleanup, err := constants.GetDryRunDir(constants.EnvVarUpgradeDryRunDir, "kubeadm-upgrade-dryrun", klog.Warningf)
 	if err != nil {
 		return err
 	}
 
-	defer os.RemoveAll(dryRunManifestDir)
+	defer cleanup()
 	// etcd upgrade is done prior to other control plane components; the etcd phase prints the manifest in dry-run mode
 	if internalcfg.Etcd.Local != nil && etcdUpgrade {
 		fatal, err := CheckEtcdDowngrade(internalcfg, constants.GetStaticPodDirectory())
