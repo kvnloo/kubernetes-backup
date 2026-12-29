@@ -19,7 +19,7 @@ package cache
 import (
 	"fmt"
 	"maps"
-	"slices"
+
 	"sort"
 	"testing"
 
@@ -27,7 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -199,6 +199,8 @@ func TestNewSnapshot(t *testing.T) {
 	podWithAnnotations := st.MakePod().Name("foo").Namespace("ns").Node("node-1").Annotations(map[string]string{"custom": "annotation"}).Obj()
 	podWithPort := st.MakePod().Name("foo").Namespace("foo").Node("node-0").ContainerPort([]v1.ContainerPort{{HostPort: 8080}}).Obj()
 	podWithAntiAffitiny := st.MakePod().Name("baz").Namespace("ns").PodAntiAffinity("another", &metav1.LabelSelector{MatchLabels: map[string]string{"another": "label"}}, st.PodAntiAffinityWithRequiredReq).Node("node-0").Obj()
+	podWithHostScopedAntiAffinity := st.MakePod().Name("host-scoped-aa").Namespace("ns").PodAntiAffinity(v1.LabelHostname, &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}, st.PodAntiAffinityWithRequiredReq).Node("node-0").Obj()
+	podWithMixedAntiAffinity := st.MakePod().Name("mixed-aa").Namespace("ns").PodAntiAffinity(v1.LabelHostname, &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}, st.PodAntiAffinityWithRequiredReq).PodAntiAffinity("zone", &metav1.LabelSelector{MatchLabels: map[string]string{"baz": "qux"}}, st.PodAntiAffinityWithRequiredReq).Node("node-0").Obj()
 	podsWithAffitiny := []*v1.Pod{
 		st.MakePod().Name("bar").Namespace("ns").PodAffinity("baz", &metav1.LabelSelector{MatchLabels: map[string]string{"baz": "qux"}}, st.PodAffinityWithRequiredReq).Node("node-2").Obj(),
 		st.MakePod().Name("bar").Namespace("ns").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).Node("node-0").Obj(),
@@ -210,14 +212,15 @@ func TestNewSnapshot(t *testing.T) {
 		st.MakePod().Name("bak").Namespace("baz").Node("node-2").PVC("pvc2").Obj(),
 	}
 	testCases := []struct {
-		name                         string
-		pods                         []*v1.Pod
-		nodes                        []*v1.Node
-		expectedNodesInfos           []*framework.NodeInfo
-		expectedNumNodes             int
-		expectedPodsWithAffinity     int
-		expectedPodsWithAntiAffinity int
-		expectedUsedPVCCounts        map[string]int
+		name                                      string
+		pods                                      []*v1.Pod
+		nodes                                     []*v1.Node
+		expectedNodesInfos                        []*framework.NodeInfo
+		expectedNumNodes                          int
+		expectedPodsWithAffinity                  int
+		expectedPodsWithAntiAffinity              int
+		expectedPodsWithNonHostScopedAntiAffinity int
+		expectedUsedPVCCounts                     map[string]int
 	}{
 		{
 			name:                  "no pods no nodes",
@@ -352,60 +355,247 @@ func TestNewSnapshot(t *testing.T) {
 					Pods: []fwk.PodInfo{},
 				},
 			},
-			expectedNumNodes:             2,
-			expectedPodsWithAffinity:     1,
-			expectedPodsWithAntiAffinity: 1,
-			expectedUsedPVCCounts:        map[string]int{},
+			expectedNumNodes:                          2,
+			expectedPodsWithAffinity:                  1,
+			expectedPodsWithAntiAffinity:              1,
+			expectedPodsWithNonHostScopedAntiAffinity: 1,
+			expectedUsedPVCCounts:                     map[string]int{},
+		},
+		{
+			name: "multiple nodes, pod with host-scoped anti-affinity",
+			pods: []*v1.Pod{
+				podWithHostScopedAntiAffinity,
+			},
+			nodes: []*v1.Node{
+				{ObjectMeta: metav1.ObjectMeta{Name: "node-0", Labels: map[string]string{"foo": "bar"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}},
+			},
+			expectedNodesInfos: []*framework.NodeInfo{
+				{
+					Pods: []fwk.PodInfo{
+						&framework.PodInfo{
+							Pod: podWithHostScopedAntiAffinity,
+							RequiredAntiAffinityTerms: []fwk.AffinityTerm{
+								{
+									Namespaces:        sets.New("ns"),
+									Selector:          labels.SelectorFromSet(map[string]string{"foo": "bar"}),
+									TopologyKey:       v1.LabelHostname,
+									NamespaceSelector: labels.Nothing(),
+								},
+							},
+						},
+					},
+				},
+				{
+					Pods: []fwk.PodInfo{},
+				},
+			},
+			expectedNumNodes:                          2,
+			expectedPodsWithAffinity:                  1,
+			expectedPodsWithAntiAffinity:              1,
+			expectedPodsWithNonHostScopedAntiAffinity: 0,
+			expectedUsedPVCCounts:                     map[string]int{},
+		},
+		{
+			name: "multiple nodes, pod with mixed anti-affinity",
+			pods: []*v1.Pod{
+				podWithMixedAntiAffinity,
+			},
+			nodes: []*v1.Node{
+				{ObjectMeta: metav1.ObjectMeta{Name: "node-0", Labels: map[string]string{"foo": "bar", "baz": "qux"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}},
+			},
+			expectedNodesInfos: []*framework.NodeInfo{
+				{
+					Pods: []fwk.PodInfo{
+						&framework.PodInfo{
+							Pod: podWithMixedAntiAffinity,
+							RequiredAntiAffinityTerms: []fwk.AffinityTerm{
+								{
+									Namespaces:        sets.New("ns"),
+									Selector:          labels.SelectorFromSet(map[string]string{"foo": "bar"}),
+									TopologyKey:       v1.LabelHostname,
+									NamespaceSelector: labels.Nothing(),
+								},
+								{
+									Namespaces:        sets.New("ns"),
+									Selector:          labels.SelectorFromSet(map[string]string{"baz": "qux"}),
+									TopologyKey:       "zone",
+									NamespaceSelector: labels.Nothing(),
+								},
+							},
+						},
+					},
+				},
+				{
+					Pods: []fwk.PodInfo{},
+				},
+			},
+			expectedNumNodes:                          2,
+			expectedPodsWithAffinity:                  1,
+			expectedPodsWithAntiAffinity:              1,
+			expectedPodsWithNonHostScopedAntiAffinity: 1,
+			expectedUsedPVCCounts:                     map[string]int{},
 		},
 	}
 
-	for _, test := range testCases {
-		t.Run(test.name, func(t *testing.T) {
-			snapshot := NewSnapshot(test.pods, test.nodes)
+	for _, fastPathEnabled := range []bool{true, false} {
+		for _, test := range testCases {
+			t.Run(fmt.Sprintf("%s/fastPath=%v", test.name, fastPathEnabled), func(t *testing.T) {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.InterPodAffinityHostnameFastPath: fastPathEnabled,
+				})
 
-			if test.expectedNumNodes != snapshot.NumNodesInPlacement() {
-				t.Errorf("unexpected number of nodes, want: %v, got: %v", test.expectedNumNodes, snapshot.NumNodesInPlacement())
-			}
+				snapshot := NewSnapshot(test.pods, test.nodes)
 
-			for i, node := range test.nodes {
-				info, err := snapshot.Get(node.Name)
+				if test.expectedNumNodes != snapshot.NumNodesInPlacement() {
+					t.Errorf("unexpected number of nodes, want: %v, got: %v", test.expectedNumNodes, snapshot.NumNodesInPlacement())
+				}
+
+				for i, node := range test.nodes {
+					info, err := snapshot.Get(node.Name)
+					if err != nil {
+						t.Errorf("unexpected error but got %s", err)
+					}
+					if info == nil {
+						t.Error("node infos should not be nil")
+					}
+					for j := range test.expectedNodesInfos[i].Pods {
+						if diff := cmp.Diff(test.expectedNodesInfos[i].Pods[j], info.GetPods()[j], cmpopts.IgnoreUnexported(framework.PodInfo{})); diff != "" {
+							t.Errorf("Unexpected PodInfo (-want +got):\n%s", diff)
+						}
+					}
+				}
+
+				affinityList, err := snapshot.HavePodsWithAffinityList()
 				if err != nil {
 					t.Errorf("unexpected error but got %s", err)
 				}
-				if info == nil {
-					t.Error("node infos should not be nil")
+				if test.expectedPodsWithAffinity != len(affinityList) {
+					t.Errorf("unexpected affinityList number, want: %v, got: %v", test.expectedPodsWithAffinity, len(affinityList))
 				}
-				for j := range test.expectedNodesInfos[i].Pods {
-					if diff := cmp.Diff(test.expectedNodesInfos[i].Pods[j], info.GetPods()[j], cmpopts.IgnoreUnexported(framework.PodInfo{})); diff != "" {
-						t.Errorf("Unexpected PodInfo (-want +got):\n%s", diff)
+
+				antiAffinityList, err := snapshot.HavePodsWithRequiredAntiAffinityList()
+				if err != nil {
+					t.Errorf("unexpected error but got %s", err)
+				}
+				if test.expectedPodsWithAntiAffinity != len(antiAffinityList) {
+					t.Errorf("unexpected antiAffinityList number, want: %v, got: %v", test.expectedPodsWithAntiAffinity, len(antiAffinityList))
+				}
+				nonHostScopedAntiAffinityList, err := snapshot.HavePodsWithRequiredNonHostScopedAntiAffinityList()
+				if err != nil {
+					t.Errorf("unexpected error but got %s", err)
+				}
+				expectedNonHostScopedCount := test.expectedPodsWithNonHostScopedAntiAffinity
+				if !fastPathEnabled {
+					expectedNonHostScopedCount = 0
+				}
+				if expectedNonHostScopedCount != len(nonHostScopedAntiAffinityList) {
+					t.Errorf("unexpected nonHostScopedAntiAffinityList number, want: %v, got: %v", expectedNonHostScopedCount, len(nonHostScopedAntiAffinityList))
+				}
+
+				for key := range test.expectedUsedPVCCounts {
+					if !snapshot.IsPVCUsedByPods(key) {
+						t.Errorf("unexpected IsPVCUsedByPods for %s, want: true, got: false", key)
 					}
 				}
-			}
 
-			affinityList, err := snapshot.HavePodsWithAffinityList()
-			if err != nil {
-				t.Errorf("unexpected error but got %s", err)
-			}
-			if test.expectedPodsWithAffinity != len(affinityList) {
-				t.Errorf("unexpected affinityList number, want: %v, got: %v", test.expectedPodsWithAffinity, len(affinityList))
-			}
-
-			antiAffinityList, err := snapshot.HavePodsWithRequiredAntiAffinityList()
-			if err != nil {
-				t.Errorf("unexpected error but got %s", err)
-			}
-			if test.expectedPodsWithAntiAffinity != len(antiAffinityList) {
-				t.Errorf("unexpected antiAffinityList number, want: %v, got: %v", test.expectedPodsWithAntiAffinity, len(antiAffinityList))
-			}
-
-			for key := range test.expectedUsedPVCCounts {
-				if !snapshot.IsPVCUsedByPods(key) {
-					t.Errorf("unexpected IsPVCUsedByPods for %s, want: true, got: false", key)
+				if diff := cmp.Diff(test.expectedUsedPVCCounts, snapshot.usedPVCRefCounts); diff != "" {
+					t.Errorf("Unexpected usedPVCSet (-want +got):\n%s", diff)
 				}
+			})
+		}
+	}
+}
+
+// TestNewSnapshotNodeOrder checks the order of NewSnapshot's node lists.
+func TestNewSnapshotNodeOrder(t *testing.T) {
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "a"}}
+	noAffinityPod := func(name, nodeName string) *v1.Pod {
+		return st.MakePod().Name(name).Namespace("ns").Node(nodeName).Obj()
+	}
+	affinityPod := func(name, nodeName string) *v1.Pod {
+		return st.MakePod().Name(name).Namespace("ns").Node(nodeName).PodAffinity("zone", selector, st.PodAffinityWithRequiredReq).Obj()
+	}
+	antiAffinityPod := func(name, nodeName string) *v1.Pod {
+		return st.MakePod().Name(name).Namespace("ns").Node(nodeName).PodAntiAffinity("zone", selector, st.PodAntiAffinityWithRequiredReq).Obj()
+	}
+	hostScopedAntiAffinityPod := func(name, nodeName string) *v1.Pod {
+		return st.MakePod().Name(name).Namespace("ns").Node(nodeName).PodAntiAffinity(v1.LabelHostname, selector, st.PodAntiAffinityWithRequiredReq).Obj()
+	}
+	pods := []*v1.Pod{
+		antiAffinityPod("p1", "missing-b"),
+		noAffinityPod("p2", ""),
+		antiAffinityPod("p3", "node-a"),
+		noAffinityPod("p4", "missing-a"),
+		affinityPod("p5", "node-c"),
+		antiAffinityPod("p6", "node-d"),
+		noAffinityPod("p7", "missing-b"),
+		hostScopedAntiAffinityPod("p8", "node-e"),
+		hostScopedAntiAffinityPod("p9", "missing-a"),
+	}
+	var nodes []*v1.Node
+	for _, name := range []string{"node-c", "node-a", "node-e", "node-a", "node-d"} {
+		nodes = append(nodes, st.MakeNode().Name(name).Obj())
+	}
+
+	for _, fastPathEnabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fastPath=%v", fastPathEnabled), func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.InterPodAffinityHostnameFastPath: fastPathEnabled,
+			})
+			names := func(list []fwk.NodeInfo, err error) []string {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, nodeInfo := range list {
+					if nodeInfo.Node() != nil {
+						got = append(got, nodeInfo.Node().Name)
+					} else {
+						got = append(got, "nodeless:"+nodeInfo.GetPods()[0].GetPod().Spec.NodeName)
+					}
+				}
+				return got
+			}
+			// p8 and p9 only have host-scoped anti-affinity, so node-e and missing-a are
+			// on the anti-affinity list but not on the non-host-scoped one.
+			wantNonHostScopedAntiAffinity := []string{"node-a", "node-d", "nodeless:missing-b"}
+			if !fastPathEnabled {
+				// The non-host-scoped list is empty when the feature gate is disabled.
+				wantNonHostScopedAntiAffinity = nil
 			}
 
-			if diff := cmp.Diff(test.expectedUsedPVCCounts, snapshot.usedPVCRefCounts); diff != "" {
-				t.Errorf("Unexpected usedPVCSet (-want +got):\n%s", diff)
+			lister := NewSnapshot(pods, nodes).NodeInfos()
+			for _, list := range []struct {
+				name      string
+				got, want []string
+			}{
+				{
+					name: "List",
+					got:  names(lister.List()),
+					want: []string{"node-c", "node-a", "node-e", "node-d", "nodeless:missing-b", "nodeless:", "nodeless:missing-a"},
+				},
+				{
+					name: "HavePodsWithAffinityList",
+					got:  names(lister.HavePodsWithAffinityList()),
+					want: []string{"node-c", "node-a", "node-e", "node-d", "nodeless:missing-b", "nodeless:missing-a"},
+				},
+				{
+					name: "HavePodsWithRequiredAntiAffinityList",
+					got:  names(lister.HavePodsWithRequiredAntiAffinityList()),
+					want: []string{"node-a", "node-e", "node-d", "nodeless:missing-b", "nodeless:missing-a"},
+				},
+				{
+					name: "HavePodsWithRequiredNonHostScopedAntiAffinityList",
+					got:  names(lister.HavePodsWithRequiredNonHostScopedAntiAffinityList()),
+					want: wantNonHostScopedAntiAffinity,
+				},
+			} {
+				if diff := cmp.Diff(list.want, list.got); diff != "" {
+					t.Errorf("%s: unexpected node order (-want +got):\n%s", list.name, diff)
+				}
 			}
 		})
 	}
@@ -567,6 +757,11 @@ func TestSnapshot_AssumeForgetAffinityAndPVC(t *testing.T) {
 	bothPod := st.MakePod().Name("both-pod").UID("both-pod").Node("node-2").
 		PodAffinity("zone", &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}, st.PodAffinityWithRequiredReq).
 		PodAntiAffinity("zone", &metav1.LabelSelector{MatchLabels: map[string]string{"baz": "qux"}}, st.PodAntiAffinityWithRequiredReq).Obj()
+	hostScopedAntiAffinityPod := st.MakePod().Name("host-scoped-aa").UID("host-scoped-aa").Node("node-1").
+		PodAntiAffinity(v1.LabelHostname, &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}, st.PodAntiAffinityWithRequiredReq).Obj()
+	mixedAntiAffinityPod := st.MakePod().Name("mixed-aa").UID("mixed-aa").Node("node-2").
+		PodAntiAffinity(v1.LabelHostname, &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}, st.PodAntiAffinityWithRequiredReq).
+		PodAntiAffinity("zone", &metav1.LabelSelector{MatchLabels: map[string]string{"baz": "qux"}}, st.PodAntiAffinityWithRequiredReq).Obj()
 	pvcPod := st.MakePod().Name("pvc-pod").UID("pvc-pod").Namespace("ns").Node("node-1").PVC("my-pvc").Obj()
 	// pvcPod2 references the same PVC as pvcPod on the same node, to exercise the
 	// shared-PVC reference-counting path.
@@ -608,10 +803,11 @@ func TestSnapshot_AssumeForgetAffinityAndPVC(t *testing.T) {
 		podsToForget []*v1.Pod
 		// forgetAll calls forgetAllAssumedPods instead of forgetting podsToForget
 		// one by one. It exercises the LIFO revert of all leftover assumed pods.
-		forgetAll                bool
-		expectedAffinity         sets.Set[string]
-		expectedAntiAffinity     sets.Set[string]
-		expectedUsedPVCRefCounts map[string]int
+		forgetAll                         bool
+		expectedAffinity                  sets.Set[string]
+		expectedAntiAffinity              sets.Set[string]
+		expectedNonHostScopedAntiAffinity sets.Set[string]
+		expectedUsedPVCRefCounts          map[string]int
 	}{
 		{
 			name:             "assume pod with required affinity",
@@ -622,8 +818,9 @@ func TestSnapshot_AssumeForgetAffinityAndPVC(t *testing.T) {
 			name:         "assume pod with required anti-affinity",
 			podsToAssume: []*v1.Pod{antiAffinityPod},
 			// A pod declaring anti-affinity also counts as having affinity terms.
-			expectedAffinity:     sets.New("node-1"),
-			expectedAntiAffinity: sets.New("node-1"),
+			expectedAffinity:                  sets.New("node-1"),
+			expectedAntiAffinity:              sets.New("node-1"),
+			expectedNonHostScopedAntiAffinity: sets.New("node-1"),
 		},
 		{
 			name:                     "assume pod with a PVC volume",
@@ -665,11 +862,12 @@ func TestSnapshot_AssumeForgetAffinityAndPVC(t *testing.T) {
 			// Same as the affinity case above, but for required anti-affinity:
 			// node-1 must remain in both lists because the first pod still has
 			// (anti-)affinity terms.
-			name:                 "two pods with anti-affinity on the same node, forget the last assumed",
-			podsToAssume:         []*v1.Pod{antiAffinityPod, antiAffinityPod2},
-			podsToForget:         []*v1.Pod{antiAffinityPod2},
-			expectedAffinity:     sets.New("node-1"),
-			expectedAntiAffinity: sets.New("node-1"),
+			name:                              "two pods with anti-affinity on the same node, forget the last assumed",
+			podsToAssume:                      []*v1.Pod{antiAffinityPod, antiAffinityPod2},
+			podsToForget:                      []*v1.Pod{antiAffinityPod2},
+			expectedAffinity:                  sets.New("node-1"),
+			expectedAntiAffinity:              sets.New("node-1"),
+			expectedNonHostScopedAntiAffinity: sets.New("node-1"),
 		},
 		{
 			name:         "two pods with anti-affinity on the same node, forget both returns to baseline",
@@ -700,10 +898,34 @@ func TestSnapshot_AssumeForgetAffinityAndPVC(t *testing.T) {
 			forgetAll:    true,
 		},
 		{
-			name:                 "pod with both affinity and anti-affinity terms",
-			podsToAssume:         []*v1.Pod{bothPod},
-			expectedAffinity:     sets.New("node-2"),
-			expectedAntiAffinity: sets.New("node-2"),
+			name:                 "assume pod with host-scoped anti-affinity",
+			podsToAssume:         []*v1.Pod{hostScopedAntiAffinityPod},
+			expectedAffinity:     sets.New("node-1"),
+			expectedAntiAffinity: sets.New("node-1"),
+		},
+		{
+			name:         "forget pod with host-scoped anti-affinity returns to baseline",
+			podsToAssume: []*v1.Pod{hostScopedAntiAffinityPod},
+			podsToForget: []*v1.Pod{hostScopedAntiAffinityPod},
+		},
+		{
+			name:                              "assume pod with mixed anti-affinity",
+			podsToAssume:                      []*v1.Pod{mixedAntiAffinityPod},
+			expectedAffinity:                  sets.New("node-2"),
+			expectedAntiAffinity:              sets.New("node-2"),
+			expectedNonHostScopedAntiAffinity: sets.New("node-2"),
+		},
+		{
+			name:         "forget pod with mixed anti-affinity returns to baseline",
+			podsToAssume: []*v1.Pod{mixedAntiAffinityPod},
+			podsToForget: []*v1.Pod{mixedAntiAffinityPod},
+		},
+		{
+			name:                              "pod with both affinity and anti-affinity terms",
+			podsToAssume:                      []*v1.Pod{bothPod},
+			expectedAffinity:                  sets.New("node-2"),
+			expectedAntiAffinity:              sets.New("node-2"),
+			expectedNonHostScopedAntiAffinity: sets.New("node-2"),
 		},
 		{
 			name:                     "pod with mixed volumes only tracks the PVC",
@@ -741,77 +963,104 @@ func TestSnapshot_AssumeForgetAffinityAndPVC(t *testing.T) {
 			// plus several pods assumed onto node-1 and partially forgotten in
 			// reverse order. node-1 must appear in the affinity list exactly
 			// once even though two assumed pods declare affinity terms there.
-			name:                     "pre-existing state with multiple assume and partial forget",
-			initialPods:              []*v1.Pod{preexistingAffinityPod, preexistingAntiAffinityPod, preexistingPVCPod},
-			podsToAssume:             []*v1.Pod{affinityPod, pvcPod, antiAffinityPod},
-			podsToForget:             []*v1.Pod{antiAffinityPod, pvcPod},
-			expectedAffinity:         sets.New("node-1", "node-2"),
-			expectedAntiAffinity:     sets.New("node-2"),
-			expectedUsedPVCRefCounts: map[string]int{"ns/pre-pvc": 1},
+			name:                              "pre-existing state with multiple assume and partial forget",
+			initialPods:                       []*v1.Pod{preexistingAffinityPod, preexistingAntiAffinityPod, preexistingPVCPod},
+			podsToAssume:                      []*v1.Pod{affinityPod, pvcPod, antiAffinityPod},
+			podsToForget:                      []*v1.Pod{antiAffinityPod, pvcPod},
+			expectedAffinity:                  sets.New("node-1", "node-2"),
+			expectedAntiAffinity:              sets.New("node-2"),
+			expectedNonHostScopedAntiAffinity: sets.New("node-2"),
+			expectedUsedPVCRefCounts:          map[string]int{"ns/pre-pvc": 1},
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			logger, _ := ktesting.NewTestContext(t)
-			snapshot := NewSnapshot(tt.initialPods, []*v1.Node{node1, node2})
+	for _, fastPathEnabled := range []bool{true, false} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/fastPath=%v", tt.name, fastPathEnabled), func(t *testing.T) {
+				logger, _ := ktesting.NewTestContext(t)
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.InterPodAffinityHostnameFastPath: fastPathEnabled,
+				})
+				snapshot := NewSnapshot(tt.initialPods, []*v1.Node{node1, node2})
 
-			for _, p := range tt.podsToAssume {
-				if err := snapshot.AssumePod(mustPodInfo(p)); err != nil {
-					t.Fatalf("Failed to assume pod %q: %v", p.Name, err)
-				}
-			}
-			if tt.forgetAll {
-				snapshot.forgetAllAssumedPods(logger)
-				if len(snapshot.assumedPodStates) != 0 {
-					t.Errorf("Expected assumedPodStates to be empty after forgetAll, but has %d entries", len(snapshot.assumedPodStates))
-				}
-				if len(snapshot.assumedPodKeys) != 0 {
-					t.Errorf("Expected assumedPodKeys to be empty after forgetAll, but has %d entries", len(snapshot.assumedPodKeys))
-				}
-			} else {
-				for _, p := range tt.podsToForget {
-					if err := snapshot.ForgetPod(logger, p); err != nil {
-						t.Fatalf("Failed to forget pod %q: %v", p.Name, err)
+				for _, p := range tt.podsToAssume {
+					if err := snapshot.AssumePod(mustPodInfo(p)); err != nil {
+						t.Fatalf("Failed to assume pod %q: %v", p.Name, err)
 					}
 				}
-			}
+				if tt.forgetAll {
+					snapshot.forgetAllAssumedPods(logger)
+					if len(snapshot.assumedPodStates) != 0 {
+						t.Errorf("Expected assumedPodStates to be empty after forgetAll, but has %d entries", len(snapshot.assumedPodStates))
+					}
+					if len(snapshot.assumedPodKeys) != 0 {
+						t.Errorf("Expected assumedPodKeys to be empty after forgetAll, but has %d entries", len(snapshot.assumedPodKeys))
+					}
+				} else {
+					for _, p := range tt.podsToForget {
+						if err := snapshot.ForgetPod(logger, p); err != nil {
+							t.Fatalf("Failed to forget pod %q: %v", p.Name, err)
+						}
+					}
+				}
 
-			affinityList, err := snapshot.HavePodsWithAffinityList()
-			if err != nil {
-				t.Fatalf("HavePodsWithAffinityList failed: %v", err)
-			}
-			gotAffinity := make([]string, 0, len(affinityList))
-			for _, n := range affinityList {
-				gotAffinity = append(gotAffinity, n.Node().Name)
-			}
-			slices.Sort(gotAffinity)
-			// Comparing sorted node name slices also catches duplicated entries.
-			if diff := cmp.Diff(sets.List(tt.expectedAffinity), gotAffinity); diff != "" {
-				t.Errorf("Unexpected affinity node list (-want +got):\n%s", diff)
-			}
+				affinityList, err := snapshot.HavePodsWithAffinityList()
+				if err != nil {
+					t.Fatalf("HavePodsWithAffinityList failed: %v", err)
+				}
+				gotAffinity := sets.New[string]()
+				for _, n := range affinityList {
+					gotAffinity.Insert(n.Node().Name)
+				}
+				wantAffinity := tt.expectedAffinity
+				if wantAffinity == nil {
+					wantAffinity = sets.New[string]()
+				}
+				if diff := cmp.Diff(wantAffinity, gotAffinity); diff != "" {
+					t.Errorf("Unexpected affinity node list (-want +got):\n%s", diff)
+				}
 
-			antiAffinityList, err := snapshot.HavePodsWithRequiredAntiAffinityList()
-			if err != nil {
-				t.Fatalf("HavePodsWithRequiredAntiAffinityList failed: %v", err)
-			}
-			gotAntiAffinity := make([]string, 0, len(antiAffinityList))
-			for _, n := range antiAffinityList {
-				gotAntiAffinity = append(gotAntiAffinity, n.Node().Name)
-			}
-			slices.Sort(gotAntiAffinity)
-			if diff := cmp.Diff(sets.List(tt.expectedAntiAffinity), gotAntiAffinity); diff != "" {
-				t.Errorf("Unexpected anti-affinity node list (-want +got):\n%s", diff)
-			}
+				antiAffinityList, err := snapshot.HavePodsWithRequiredAntiAffinityList()
+				if err != nil {
+					t.Fatalf("HavePodsWithRequiredAntiAffinityList failed: %v", err)
+				}
+				gotAntiAffinity := sets.New[string]()
+				for _, n := range antiAffinityList {
+					gotAntiAffinity.Insert(n.Node().Name)
+				}
+				wantAntiAffinity := tt.expectedAntiAffinity
+				if wantAntiAffinity == nil {
+					wantAntiAffinity = sets.New[string]()
+				}
+				if diff := cmp.Diff(wantAntiAffinity, gotAntiAffinity); diff != "" {
+					t.Errorf("Unexpected anti-affinity node list (-want +got):\n%s", diff)
+				}
 
-			wantPVC := tt.expectedUsedPVCRefCounts
-			if wantPVC == nil {
-				wantPVC = map[string]int{}
-			}
-			if diff := cmp.Diff(wantPVC, snapshot.usedPVCRefCounts); diff != "" {
-				t.Errorf("Unexpected usedPVCRefCounts (-want +got):\n%s", diff)
-			}
-		})
+				nonHostScopedAntiAffinityList, err := snapshot.HavePodsWithRequiredNonHostScopedAntiAffinityList()
+				if err != nil {
+					t.Fatalf("HavePodsWithRequiredNonHostScopedAntiAffinityList failed: %v", err)
+				}
+				gotNonHostScopedAntiAffinity := sets.New[string]()
+				for _, n := range nonHostScopedAntiAffinityList {
+					gotNonHostScopedAntiAffinity.Insert(n.Node().Name)
+				}
+				wantNonHostScopedAntiAffinity := tt.expectedNonHostScopedAntiAffinity
+				if wantNonHostScopedAntiAffinity == nil || !fastPathEnabled {
+					wantNonHostScopedAntiAffinity = sets.New[string]()
+				}
+				if diff := cmp.Diff(wantNonHostScopedAntiAffinity, gotNonHostScopedAntiAffinity); diff != "" {
+					t.Errorf("Unexpected non-host-scoped anti-affinity node list (-want +got):\n%s", diff)
+				}
+
+				wantPVC := tt.expectedUsedPVCRefCounts
+				if wantPVC == nil {
+					wantPVC = map[string]int{}
+				}
+				if diff := cmp.Diff(wantPVC, snapshot.usedPVCRefCounts); diff != "" {
+					t.Errorf("Unexpected usedPVCRefCounts (-want +got):\n%s", diff)
+				}
+			})
+		}
 	}
 }
 
@@ -1075,6 +1324,22 @@ func TestSnapshot_Mutations(t *testing.T) {
 			},
 		},
 		{
+			name: "Modify havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList (Remove)",
+			initialPods: []*v1.Pod{
+				podWithAntiAffinity,
+			},
+			initialNodes: []*v1.Node{
+				{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"key": "value"}}},
+			},
+			modifySnapshot: func(logger klog.Logger, s *Snapshot) {
+				node := s.nodeInfoMap["node-1"]
+				if err := node.RemovePod(logger, podWithAntiAffinity); err != nil {
+					t.Fatalf("Failed to remove pod: %v", err)
+				}
+				s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList = []fwk.NodeInfo{}
+			},
+		},
+		{
 			name: "Modify nodeInfoList directly",
 			initialNodes: []*v1.Node{
 				{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}},
@@ -1112,57 +1377,64 @@ func TestSnapshot_Mutations(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			logger, _ := ktesting.NewTestContext(t)
-			s := NewSnapshot(tt.initialPods, tt.initialNodes)
+	for _, interPodAffinityHostnameFastPathEnabled := range []bool{true, false} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/InterPodAffinityHostnameFastPath=%v", tt.name, interPodAffinityHostnameFastPathEnabled), func(t *testing.T) {
+				logger, _ := ktesting.NewTestContext(t)
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InterPodAffinityHostnameFastPath, interPodAffinityHostnameFastPathEnabled)
+				s := NewSnapshot(tt.initialPods, tt.initialNodes)
 
-			// Store original state for deep verification
-			origNodeInfoMap, origNodeInfoList, origAffinityList, origAntiAffinityList, origUsedPVCRefCounts, origPGStates := simplifySnapshot(s)
+				// Store original state for deep verification
+				origNodeInfoMap, origNodeInfoList, origAffinityList, origAntiAffinityList, origUsedPVCRefCounts, origPGStates, origNonHostScopedAntiAffinityList := simplifySnapshot(s)
 
-			err := s.StartMutations()
-			if err != nil {
-				t.Fatalf("failed to prepare a backup")
-			}
-			tt.modifySnapshot(logger, s)
-			err = s.EndMutations()
-			if err != nil {
-				t.Fatalf("failed to restore a backup")
-			}
+				err := s.StartMutations()
+				if err != nil {
+					t.Fatalf("failed to prepare a backup")
+				}
+				tt.modifySnapshot(logger, s)
+				err = s.EndMutations()
+				if err != nil {
+					t.Fatalf("failed to restore a backup")
+				}
 
-			// Get state after for verification
-			postRestoreNodeInfoMap, postRestoreNodeInfoList, postRestoreAffinityList, postRestoreAntiAffinityList, postRestoreUsedPVCRefCounts, postRestorePGStates := simplifySnapshot(s)
+				// Get state after for verification
+				postRestoreNodeInfoMap, postRestoreNodeInfoList, postRestoreAffinityList, postRestoreAntiAffinityList, postRestoreUsedPVCRefCounts, postRestorePGStates, postRestoreNonHostScopedAntiAffinityList := simplifySnapshot(s)
 
-			if diff := cmp.Diff(origNodeInfoMap, postRestoreNodeInfoMap); diff != "" {
-				t.Errorf("nodeInfoMap mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origNodeInfoList, postRestoreNodeInfoList); diff != "" {
-				t.Errorf("nodeInfoList mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origAffinityList, postRestoreAffinityList); diff != "" {
-				t.Errorf("havePodsWithAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origAntiAffinityList, postRestoreAntiAffinityList); diff != "" {
-				t.Errorf("havePodsWithRequiredAntiAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origUsedPVCRefCounts, postRestoreUsedPVCRefCounts); diff != "" {
-				t.Errorf("usedPVCRefCounts mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origPGStates, postRestorePGStates); diff != "" {
-				t.Errorf("podGroupStates mismatch (-want +got):\n%s", diff)
-			}
-		})
+				if diff := cmp.Diff(origNodeInfoMap, postRestoreNodeInfoMap); diff != "" {
+					t.Errorf("nodeInfoMap mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origNodeInfoList, postRestoreNodeInfoList); diff != "" {
+					t.Errorf("nodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origAffinityList, postRestoreAffinityList); diff != "" {
+					t.Errorf("havePodsWithAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origAntiAffinityList, postRestoreAntiAffinityList); diff != "" {
+					t.Errorf("havePodsWithRequiredAntiAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origUsedPVCRefCounts, postRestoreUsedPVCRefCounts); diff != "" {
+					t.Errorf("usedPVCRefCounts mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origPGStates, postRestorePGStates); diff != "" {
+					t.Errorf("podGroupStates mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origNonHostScopedAntiAffinityList, postRestoreNonHostScopedAntiAffinityList); diff != "" {
+					t.Errorf("havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
 	}
 }
 
 // simplifySnapshot for comparison in unit tests
-func simplifySnapshot(s *Snapshot) (map[string][]string, []string, []string, []string, map[string]int, map[string][]string) {
+func simplifySnapshot(s *Snapshot) (map[string][]string, []string, []string, []string, map[string]int, map[string][]string, []string) {
 	nodeInfoMap := make(map[string][]string)
 	var nodeInfoList []string
 	var affinityList []string
 	var antiAffinityList []string
 	usedPVCRefCounts := make(map[string]int)
 	pgStates := make(map[string][]string)
+	var nonHostScopedAntiAffinityList []string
 	for _, nodeInfo := range s.nodeInfoMap {
 		for _, p := range nodeInfo.GetPods() {
 			nodeInfoMap[nodeInfo.Node().Name] = append(nodeInfoMap[nodeInfo.Node().Name], p.GetPod().Name)
@@ -1190,7 +1462,10 @@ func simplifySnapshot(s *Snapshot) (map[string][]string, []string, []string, []s
 		}
 	}
 
-	return nodeInfoMap, nodeInfoList, affinityList, antiAffinityList, usedPVCRefCounts, pgStates
+	for _, nodeInfo := range s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList {
+		nonHostScopedAntiAffinityList = append(nonHostScopedAntiAffinityList, nodeInfo.Node().Name)
+	}
+	return nodeInfoMap, nodeInfoList, affinityList, antiAffinityList, usedPVCRefCounts, pgStates, nonHostScopedAntiAffinityList
 }
 
 func TestSnapshot_MultipleMutations(t *testing.T) {
@@ -1378,6 +1653,7 @@ func TestSnapshot_AddRemovePodWithoutMutations(t *testing.T) {
 func TestSnapshot_AddRemovePod(t *testing.T) {
 	podWithAffinity := st.MakePod().Name("p-aff").Namespace("ns").UID("p-aff").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).Node("node-1").Obj()
 	podWithAntiAffinity := st.MakePod().Name("p-anti").Namespace("ns").UID("p-anti").PodAntiAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAntiAffinityWithRequiredReq).Node("node-1").Obj()
+	podWithHostScopedAntiAffinity := st.MakePod().Name("p-anti-host").Namespace("ns").UID("p-anti-host").PodAntiAffinity(v1.LabelHostname, &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAntiAffinityWithRequiredReq).Node("node-1").Obj()
 	podWithPVC := st.MakePod().Name("p-pvc").Namespace("ns").UID("p-pvc").PVC("pvc-1").Node("node-1").Obj()
 
 	type operation struct {
@@ -1388,32 +1664,34 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                  string
-		initialPods           []*v1.Pod
-		initialNodes          []*v1.Node
-		initialPodGroups      []*schedulingv1alpha3.PodGroup
-		operations            []operation
-		expectedAffinityNodes int
-		expectedAntiAffNodes  int
-		expectedPVCCount      map[string]int
-		expectedPodsOnNode    map[string][]string
-		expectedMissingNodes  []string
-		expectedPodGroups     map[string][]string
+		name                            string
+		initialPods                     []*v1.Pod
+		initialNodes                    []*v1.Node
+		initialPodGroups                []*schedulingv1beta1.PodGroup
+		operations                      []operation
+		expectedAffinityNodeNames       sets.Set[string]
+		expectedAntiAffNodeNames        sets.Set[string]
+		expectedNonHostAntiAffNodeNames sets.Set[string]
+		expectedPVCCount                map[string]int
+		expectedPodsOnNode              map[string][]string
+		expectedMissingNodes            []string
+		expectedPodGroups               map[string][]string
 	}{
 		{
-			name:                  "AddPod with affinity",
-			initialNodes:          []*v1.Node{st.MakeNode().Name("node-1").Obj()},
-			operations:            []operation{{opType: "add", pod: podWithAffinity}},
-			expectedAffinityNodes: 1,
-			expectedPodsOnNode:    map[string][]string{"node-1": {"p-aff"}},
+			name:                      "AddPod with affinity",
+			initialNodes:              []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			operations:                []operation{{opType: "add", pod: podWithAffinity}},
+			expectedAffinityNodeNames: sets.New("node-1"),
+			expectedPodsOnNode:        map[string][]string{"node-1": {"p-aff"}},
 		},
 		{
-			name:                  "AddPod with anti-affinity",
-			initialNodes:          []*v1.Node{st.MakeNode().Name("node-1").Obj()},
-			operations:            []operation{{opType: "add", pod: podWithAntiAffinity}},
-			expectedAffinityNodes: 1,
-			expectedAntiAffNodes:  1,
-			expectedPodsOnNode:    map[string][]string{"node-1": {"p-anti"}},
+			name:                            "AddPod with anti-affinity",
+			initialNodes:                    []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			operations:                      []operation{{opType: "add", pod: podWithAntiAffinity}},
+			expectedAffinityNodeNames:       sets.New("node-1"),
+			expectedAntiAffNodeNames:        sets.New("node-1"),
+			expectedNonHostAntiAffNodeNames: sets.New("node-1"),
+			expectedPodsOnNode:              map[string][]string{"node-1": {"p-anti"}},
 		},
 		{
 			name:               "AddPod with PVC updates usedPVCRefCounts",
@@ -1423,21 +1701,18 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 			expectedPodsOnNode: map[string][]string{"node-1": {"p-pvc"}},
 		},
 		{
-			name:                  "RemovePod removes node from affinity list",
-			initialNodes:          []*v1.Node{st.MakeNode().Name("node-1").Obj()},
-			initialPods:           []*v1.Pod{podWithAffinity},
-			operations:            []operation{{opType: "remove", pod: podWithAffinity}},
-			expectedAffinityNodes: 0,
-			expectedPodsOnNode:    map[string][]string{"node-1": {}},
+			name:               "RemovePod removes node from affinity list",
+			initialNodes:       []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:        []*v1.Pod{podWithAffinity},
+			operations:         []operation{{opType: "remove", pod: podWithAffinity}},
+			expectedPodsOnNode: map[string][]string{"node-1": {}},
 		},
 		{
-			name:                  "RemovePod removes node from anti-affinity list",
-			initialNodes:          []*v1.Node{st.MakeNode().Name("node-1").Obj()},
-			initialPods:           []*v1.Pod{podWithAntiAffinity},
-			operations:            []operation{{opType: "remove", pod: podWithAntiAffinity}},
-			expectedAffinityNodes: 0,
-			expectedAntiAffNodes:  0,
-			expectedPodsOnNode:    map[string][]string{"node-1": {}},
+			name:               "RemovePod removes node from anti-affinity list",
+			initialNodes:       []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:        []*v1.Pod{podWithAntiAffinity},
+			operations:         []operation{{opType: "remove", pod: podWithAntiAffinity}},
+			expectedPodsOnNode: map[string][]string{"node-1": {}},
 		},
 		{
 			name:               "RemovePod with PVC updates usedPVCRefCounts",
@@ -1461,7 +1736,7 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 				{opType: "add", pod: podWithAffinity},
 				{opType: "remove", pod: st.MakePod().Name("p1").UID("p1").Node("node-1").Obj()},
 			},
-			expectedAffinityNodes: 1,
+			expectedAffinityNodeNames: sets.New("node-1"),
 			expectedPodsOnNode: map[string][]string{
 				"node-1": {"p-aff"},
 				"node-2": {"p2"},
@@ -1475,8 +1750,8 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 				{opType: "remove", pod: podWithAffinity},
 				{opType: "add", pod: podWithAffinity},
 			},
-			expectedAffinityNodes: 1,
-			expectedPodsOnNode:    map[string][]string{"node-1": {"p-aff"}},
+			expectedAffinityNodeNames: sets.New("node-1"),
+			expectedPodsOnNode:        map[string][]string{"node-1": {"p-aff"}},
 		},
 		{
 			name:         "Remove non-existent pod",
@@ -1485,8 +1760,46 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 			operations: []operation{
 				{opType: "remove", pod: podWithAffinity, expectErr: true},
 			},
-			expectedAffinityNodes: 0,
-			expectedPodsOnNode:    map[string][]string{"node-1": {}},
+			expectedPodsOnNode: map[string][]string{"node-1": {}},
+		},
+		{
+			name:                            "AddPod with host-scoped anti-affinity",
+			initialNodes:                    []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			operations:                      []operation{{opType: "add", pod: podWithHostScopedAntiAffinity}},
+			expectedAffinityNodeNames:       sets.New("node-1"),
+			expectedAntiAffNodeNames:        sets.New("node-1"),
+			expectedNonHostAntiAffNodeNames: sets.New[string](),
+			expectedPodsOnNode:              map[string][]string{"node-1": {"p-anti-host"}},
+		},
+		{
+			name:                            "AddPod with anti-affinity, initial host-scoped anti-affinity",
+			initialNodes:                    []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:                     []*v1.Pod{podWithHostScopedAntiAffinity},
+			operations:                      []operation{{opType: "add", pod: podWithAntiAffinity}},
+			expectedAffinityNodeNames:       sets.New("node-1"),
+			expectedAntiAffNodeNames:        sets.New("node-1"),
+			expectedNonHostAntiAffNodeNames: sets.New("node-1"),
+			expectedPodsOnNode:              map[string][]string{"node-1": {"p-anti-host", "p-anti"}},
+		},
+		{
+			name:                            "AddPod with host-scoped anti-affinity, initial affinity",
+			initialNodes:                    []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:                     []*v1.Pod{podWithAffinity},
+			operations:                      []operation{{opType: "add", pod: podWithHostScopedAntiAffinity}},
+			expectedAffinityNodeNames:       sets.New("node-1"),
+			expectedAntiAffNodeNames:        sets.New("node-1"),
+			expectedNonHostAntiAffNodeNames: sets.New[string](),
+			expectedPodsOnNode:              map[string][]string{"node-1": {"p-aff", "p-anti-host"}},
+		},
+		{
+			name:                            "RemovePod with anti-affinity, leaving initial host-scoped anti-affinity",
+			initialNodes:                    []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:                     []*v1.Pod{podWithAntiAffinity, podWithHostScopedAntiAffinity},
+			operations:                      []operation{{opType: "remove", pod: podWithAntiAffinity}},
+			expectedAffinityNodeNames:       sets.New("node-1"),
+			expectedAntiAffNodeNames:        sets.New("node-1"),
+			expectedNonHostAntiAffNodeNames: sets.New[string](),
+			expectedPodsOnNode:              map[string][]string{"node-1": {"p-anti-host"}},
 		},
 		{
 			name:         "Remove pod from non-existent node",
@@ -1495,8 +1808,7 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 			operations: []operation{
 				{opType: "remove", pod: podWithAffinity, nodeName: "non-existent-node", expectErr: true},
 			},
-			expectedAffinityNodes: 0,
-			expectedPodsOnNode:    map[string][]string{"node-1": {}},
+			expectedPodsOnNode: map[string][]string{"node-1": {}},
 		},
 		{
 			name:         "Node lifecycle: temp node created and deleted",
@@ -1522,8 +1834,8 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 				{opType: "add", pod: st.MakePod().Name("p-aff-2").UID("uid-2").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).Node("node-1").Obj()},
 				{opType: "remove", pod: st.MakePod().Name("p-aff-1").UID("uid-1").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).Node("node-1").Obj()},
 			},
-			expectedAffinityNodes: 1,
-			expectedPodsOnNode:    map[string][]string{"node-1": {"p-aff-2"}},
+			expectedAffinityNodeNames: sets.New("node-1"),
+			expectedPodsOnNode:        map[string][]string{"node-1": {"p-aff-2"}},
 		},
 		{
 			name:         "Shared PVC reference counting",
@@ -1550,7 +1862,7 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 				{opType: "add", pod: st.MakePod().Name("p-aff-3").UID("uid-3").PodAffinity("k", &metav1.LabelSelector{}, st.PodAffinityWithRequiredReq).Node("node-3").Obj()},
 				{opType: "remove", pod: st.MakePod().Name("p-aff-2").UID("uid-2").PodAffinity("k", &metav1.LabelSelector{}, st.PodAffinityWithRequiredReq).Node("node-2").Obj()},
 			},
-			expectedAffinityNodes: 2,
+			expectedAffinityNodeNames: sets.New("node-1", "node-3"),
 			expectedPodsOnNode: map[string][]string{
 				"node-1": {"p-aff-1"},
 				"node-3": {"p-aff-3"},
@@ -1560,7 +1872,7 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 			name:             "PodGroup state updates",
 			initialNodes:     []*v1.Node{st.MakeNode().Name("node-1").Obj(), st.MakeNode().Name("node-2").Obj()},
 			initialPods:      []*v1.Pod{},
-			initialPodGroups: []*schedulingv1alpha3.PodGroup{st.MakePodGroup().Name("pg1").Namespace("ns").Obj()},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{st.MakePodGroup().Name("pg1").Namespace("ns").Obj()},
 			operations: []operation{
 				{opType: "add", pod: st.MakePod().Name("p1").UID("uid-1").Namespace("ns").PodGroupName("pg1").Node("node-1").Obj()},
 				{opType: "add", pod: st.MakePod().Name("p2").UID("uid-2").Namespace("ns").PodGroupName("pg1").Node("node-2").Obj()},
@@ -1570,138 +1882,990 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 				"node-2": {"p2"},
 			},
 			expectedPodGroups: map[string][]string{
-				"ns/pg1": {"p2"},
+				"podgroup/ns/pg1": {"p2"},
+			},
+		},
+	}
+
+	for _, fastPathEnabled := range []bool{true, false} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/fastPath=%v", tt.name, fastPathEnabled), func(t *testing.T) {
+				logger, _ := ktesting.NewTestContext(t)
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.GenericWorkload:                  true,
+					features.InterPodAffinityHostnameFastPath: fastPathEnabled,
+				})
+				s := NewTestSnapshotWithPodGroups(tt.initialPods, tt.initialNodes, tt.initialPodGroups, nil)
+
+				// Store original state for deep verification
+				origNodeInfoMap, origNodeInfoList, origAffinityList, origAntiAffinityList, origUsedPVCRefCounts, origPGStates, origNonHostScopedAntiAffinityList := simplifySnapshot(s)
+
+				err := s.StartMutations()
+				if err != nil {
+					t.Fatalf("failed to start mutation: %v", err)
+				}
+
+				for _, op := range tt.operations {
+					nodeName := op.nodeName
+					if nodeName == "" {
+						nodeName = op.pod.Spec.NodeName
+					}
+					switch op.opType {
+					case "add":
+						podInfo, _ := framework.NewPodInfo(op.pod)
+						err := s.AddPod(podInfo, nodeName)
+						if op.expectErr {
+							if err == nil {
+								t.Fatalf("expected error adding pod, got nil")
+							}
+						} else if err != nil {
+							t.Fatalf("unexpected error adding pod: %v", err)
+						}
+					case "remove":
+						err := s.RemovePod(logger, op.pod, nodeName)
+						if op.expectErr {
+							if err == nil {
+								t.Fatalf("expected error removing pod, got nil")
+							}
+						} else if err != nil {
+							t.Fatalf("unexpected error removing pod: %v", err)
+						}
+					default:
+						t.Fatalf("unknown operation type %q", op.opType)
+					}
+				}
+
+				if tt.expectedMissingNodes != nil {
+					for _, nodeName := range tt.expectedMissingNodes {
+						_, err := s.Get(nodeName)
+						if err == nil {
+							t.Errorf("expected node %s to be missing, but it exists", nodeName)
+						}
+					}
+				}
+
+				// Verify state during mutation
+				affNodes, _ := s.HavePodsWithAffinityList()
+				gotAffinityNames := sets.New[string]()
+				for _, n := range affNodes {
+					gotAffinityNames.Insert(n.Node().Name)
+				}
+				wantAffinityNames := tt.expectedAffinityNodeNames
+				if wantAffinityNames == nil {
+					wantAffinityNames = sets.New[string]()
+				}
+				if diff := cmp.Diff(wantAffinityNames, gotAffinityNames); diff != "" {
+					t.Errorf("Unexpected affinity node list (-want +got):\n%s", diff)
+				}
+
+				antiAffNodes, _ := s.HavePodsWithRequiredAntiAffinityList()
+				gotAntiAffNames := sets.New[string]()
+				for _, n := range antiAffNodes {
+					gotAntiAffNames.Insert(n.Node().Name)
+				}
+				wantAntiAffNames := tt.expectedAntiAffNodeNames
+				if wantAntiAffNames == nil {
+					wantAntiAffNames = sets.New[string]()
+				}
+				if diff := cmp.Diff(wantAntiAffNames, gotAntiAffNames); diff != "" {
+					t.Errorf("Unexpected anti-affinity node list (-want +got):\n%s", diff)
+				}
+
+				nonHostAntiAffNodes, _ := s.HavePodsWithRequiredNonHostScopedAntiAffinityList()
+				gotNonHostAntiAffNames := sets.New[string]()
+				for _, n := range nonHostAntiAffNodes {
+					gotNonHostAntiAffNames.Insert(n.Node().Name)
+				}
+				wantNonHostAntiAffNames := tt.expectedNonHostAntiAffNodeNames
+				if wantNonHostAntiAffNames == nil || !fastPathEnabled {
+					wantNonHostAntiAffNames = sets.New[string]()
+				}
+				if diff := cmp.Diff(wantNonHostAntiAffNames, gotNonHostAntiAffNames); diff != "" {
+					t.Errorf("Unexpected non-host-scoped anti-affinity node list (-want +got):\n%s", diff)
+				}
+
+				if tt.expectedPVCCount != nil {
+					if diff := cmp.Diff(tt.expectedPVCCount, s.usedPVCRefCounts); diff != "" {
+						t.Errorf("usedPVCRefCounts mismatch (-want +got):\n%s", diff)
+					}
+				}
+
+				if tt.expectedPodGroups != nil {
+					_, _, _, _, _, gotPGStates, _ := simplifySnapshot(s)
+					if diff := cmp.Diff(tt.expectedPodGroups, gotPGStates); diff != "" {
+						t.Errorf("podGroupStates mismatch (-want +got):\n%s", diff)
+					}
+				}
+
+				// Verify visibility in Get()
+				if tt.expectedPodsOnNode != nil {
+					for nodeName, expectedPods := range tt.expectedPodsOnNode {
+						nodeInfo, err := s.Get(nodeName)
+						if err != nil {
+							t.Fatalf("unexpected error getting node %s: %v", nodeName, err)
+						}
+						podsOnNode := make([]string, 0, len(nodeInfo.GetPods()))
+						for _, p := range nodeInfo.GetPods() {
+							podsOnNode = append(podsOnNode, p.GetPod().Name)
+						}
+						expectedPodsSet := sets.New(expectedPods...)
+						podsOnNodeSet := sets.New(podsOnNode...)
+						if diff := cmp.Diff(expectedPodsSet, podsOnNodeSet); diff != "" {
+							t.Errorf("unexpected pods on node %s: (-want +got):\n%s", nodeName, diff)
+						}
+					}
+				}
+
+				err = s.EndMutations()
+				if err != nil {
+					t.Fatalf("failed to end mutation: %v", err)
+				}
+
+				// Verify state is reverted
+				postRestoreNodeInfoMap, postRestoreNodeInfoList, postRestoreAffinityList, postRestoreAntiAffinityList, postRestoreUsedPVCRefCounts, postRestorePGStates, postRestoreNonHostScopedAntiAffinityList := simplifySnapshot(s)
+
+				if diff := cmp.Diff(origNodeInfoMap, postRestoreNodeInfoMap); diff != "" {
+					t.Errorf("nodeInfoMap mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origNodeInfoList, postRestoreNodeInfoList); diff != "" {
+					t.Errorf("nodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origAffinityList, postRestoreAffinityList); diff != "" {
+					t.Errorf("havePodsWithAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origAntiAffinityList, postRestoreAntiAffinityList); diff != "" {
+					t.Errorf("havePodsWithRequiredAntiAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origUsedPVCRefCounts, postRestoreUsedPVCRefCounts); diff != "" {
+					t.Errorf("usedPVCRefCounts mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origPGStates, postRestorePGStates); diff != "" {
+					t.Errorf("podGroupStates mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(origNonHostScopedAntiAffinityList, postRestoreNonHostScopedAntiAffinityList); diff != "" {
+					t.Errorf("havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshot_HavePodsWithRequiredNonHostScopedAntiAffinityList(t *testing.T) {
+	podWithNonHostScopedAntiAffinity := st.MakePod().Name("pod-1").UID("pod-1").Namespace("ns").
+		PodAntiAffinityExists("label", "zone", st.PodAntiAffinityWithRequiredReq).Node("node-1").Obj()
+	podWithHostScopedAntiAffinity := st.MakePod().Name("pod-2").UID("pod-2").Namespace("ns").
+		PodAntiAffinityExists("label", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).Node("node-1").Obj()
+	podWithoutAntiAffinity := st.MakePod().Name("pod-3").UID("pod-3").Namespace("ns").Node("node-2").Obj()
+	node1 := st.MakeNode().Name("node-1").Obj()
+	node2 := st.MakeNode().Name("node-2").Obj()
+
+	testCases := []struct {
+		name                                      string
+		pods                                      []*v1.Pod
+		nodes                                     []*v1.Node
+		expectedNodesWithHostnameFastpathEnabled  sets.Set[string]
+		expectedNodesWithHostnameFastpathDisabled sets.Set[string]
+	}{
+		{
+			name:                                     "2 nodes, 1 has pod with non-host-scoped AA",
+			pods:                                     []*v1.Pod{podWithNonHostScopedAntiAffinity, podWithHostScopedAntiAffinity, podWithoutAntiAffinity},
+			nodes:                                    []*v1.Node{node1, node2},
+			expectedNodesWithHostnameFastpathEnabled: sets.New("node-1"),
+			expectedNodesWithHostnameFastpathDisabled: sets.New[string](),
+		},
+		{
+			name:                                     "1 node, 1 pod with host-scoped AA",
+			pods:                                     []*v1.Pod{podWithHostScopedAntiAffinity},
+			nodes:                                    []*v1.Node{node1},
+			expectedNodesWithHostnameFastpathEnabled: sets.New[string](),
+			expectedNodesWithHostnameFastpathDisabled: sets.New[string](),
+		},
+		{
+			name:                                     "1 node, no pods",
+			pods:                                     []*v1.Pod{},
+			nodes:                                    []*v1.Node{node1},
+			expectedNodesWithHostnameFastpathEnabled: sets.New[string](),
+			expectedNodesWithHostnameFastpathDisabled: sets.New[string](),
+		},
+	}
+
+	for _, tc := range testCases {
+		for _, interPodAffinityHostnameFastPathEnabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/InterPodAffinityHostnameFastPath=%v", tc.name, interPodAffinityHostnameFastPathEnabled), func(t *testing.T) {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InterPodAffinityHostnameFastPath, interPodAffinityHostnameFastPathEnabled)
+				snapshot := NewSnapshot(tc.pods, tc.nodes)
+				antiAffinityList, err := snapshot.HavePodsWithRequiredNonHostScopedAntiAffinityList()
+				if err != nil {
+					t.Fatalf("HavePodsWithRequiredNonHostScopedAntiAffinityList failed: %v", err)
+				}
+
+				expectedNodes := tc.expectedNodesWithHostnameFastpathDisabled
+				if interPodAffinityHostnameFastPathEnabled {
+					expectedNodes = tc.expectedNodesWithHostnameFastpathEnabled
+				}
+
+				gotNodes := sets.New[string]()
+				for _, info := range antiAffinityList {
+					gotNodes.Insert(info.Node().Name)
+				}
+
+				if diff := cmp.Diff(expectedNodes, gotNodes); diff != "" {
+					t.Errorf("Unexpected nodes (-want, +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshot_AddGenericPodGroups(t *testing.T) {
+	pg1 := st.MakePodGroup().Name("pg1").Namespace("ns1").ParentCompositePodGroup("cpgMid").Obj()
+	pg2 := st.MakePodGroup().Name("pg2").Namespace("ns1").ParentCompositePodGroup("cpgRoot").Obj()
+	pgStandalone := st.MakePodGroup().Name("pgStandalone").Namespace("ns1").Obj()
+	cpgMid := st.MakeCompositePodGroup().Name("cpgMid").Namespace("ns1").ParentCompositePodGroup("cpgRoot").Obj()
+	cpgRoot := st.MakeCompositePodGroup().Name("cpgRoot").Namespace("ns1").Obj()
+
+	pg1Key := fwk.PodGroupKey("ns1", "pg1")
+	pg2Key := fwk.PodGroupKey("ns1", "pg2")
+	pgStandaloneKey := fwk.PodGroupKey("ns1", "pgStandalone")
+	cpgMidKey := fwk.CompositePodGroupKey("ns1", "cpgMid")
+	cpgRootKey := fwk.CompositePodGroupKey("ns1", "cpgRoot")
+
+	podInPG1 := st.MakePod().Name("p1").Namespace("ns1").UID("p1").PodGroupName("pg1").Obj()
+
+	tests := []struct {
+		name                     string
+		compositePodGroupEnabled bool
+		initialPods              []*v1.Pod
+		initialPGs               []*schedulingv1beta1.PodGroup
+		initialCPGs              []*schedulingv1beta1.CompositePodGroup
+		gpgsToAdd                []*fwk.GenericPodGroup
+		wantErr                  bool
+		wantPGs                  map[fwk.EntityKey]*schedulingv1beta1.PodGroup
+		wantCPGs                 map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup
+		wantChildren             map[fwk.EntityKey]sets.Set[fwk.EntityKey]
+		wantPGPodCounts          map[fwk.EntityKey]int
+	}{
+		{
+			name:                     "add podGroup with parent (parent ahead of child)",
+			compositePodGroupEnabled: true,
+			gpgsToAdd: []*fwk.GenericPodGroup{
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+				fwk.NewGenericPodGroup(pg2),
+			},
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pg2Key: pg2,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgRootKey: sets.New(pg2Key),
+			},
+		},
+		{
+			name:                     "add podGroups when parent is added after the child",
+			compositePodGroupEnabled: true,
+			gpgsToAdd: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pg1),
+				fwk.NewGenericCompositePodGroup(cpgMid),
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+			},
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pg1Key: pg1,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgMidKey:  cpgMid,
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgRootKey: sets.New(cpgMidKey),
+				cpgMidKey:  sets.New(pg1Key),
+			},
+		},
+		{
+			name:                     "add podGroup when state already exists from member pods",
+			compositePodGroupEnabled: true,
+			initialPods:              []*v1.Pod{podInPG1},
+			gpgsToAdd: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pg1),
+				fwk.NewGenericCompositePodGroup(cpgMid),
+			},
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pg1Key: pg1,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgMidKey: cpgMid,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgMidKey:  sets.New(pg1Key),
+				cpgRootKey: sets.New(cpgMidKey),
+			},
+			wantPGPodCounts: map[fwk.EntityKey]int{
+				pg1Key: 1,
+			},
+		},
+		{
+			name:                     "adding existing podGroup fails",
+			compositePodGroupEnabled: true,
+			initialPGs:               []*schedulingv1beta1.PodGroup{pgStandalone},
+			gpgsToAdd: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pgStandalone), // already exists
+			},
+			wantErr: true,
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pgStandaloneKey: pgStandalone,
+			},
+			wantCPGs:     map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{},
+		},
+		{
+			name:                     "adding existing compositePodGroup fails",
+			compositePodGroupEnabled: true,
+			initialCPGs:              []*schedulingv1beta1.CompositePodGroup{cpgRoot},
+			gpgsToAdd: []*fwk.GenericPodGroup{
+				fwk.NewGenericCompositePodGroup(cpgRoot), // already exists
+			},
+			wantErr: true,
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{},
+		},
+		{
+			name:                     "add podGroups when compositePodGroupEnabled is false skips parent-child linking",
+			compositePodGroupEnabled: false,
+			gpgsToAdd: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pg1),
+				fwk.NewGenericCompositePodGroup(cpgMid),
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+			},
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pg1Key: pg1,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgMidKey:  cpgMid,
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                 true,
+				features.TopologyAwareWorkloadScheduling: tt.compositePodGroupEnabled,
+				features.CompositePodGroup:               tt.compositePodGroupEnabled,
+			})
+
+			s := NewTestSnapshotWithPodGroups(tt.initialPods, nil, tt.initialPGs, tt.initialCPGs)
+			s.compositePodGroupEnabled = tt.compositePodGroupEnabled
+
+			for _, gpg := range tt.gpgsToAdd {
+				err := s.AddGenericPodGroup(gpg)
+				if (err != nil) != tt.wantErr {
+					t.Fatalf("AddGenericPodGroups() error = %v, wantErr %v", err, tt.wantErr)
+				}
+			}
+
+			gotPGs := make(map[fwk.EntityKey]*schedulingv1beta1.PodGroup)
+			for k, pgs := range s.podGroupStates {
+				if pgs.podGroup != nil {
+					gotPGs[k] = pgs.podGroup
+				}
+				if pgs.AllPodsCount() != tt.wantPGPodCounts[k] {
+					t.Errorf("PodGroup %s AllPodsCount() = %d, want %d", k, pgs.AllPodsCount(), tt.wantPGPodCounts[k])
+				}
+			}
+
+			gotCPGs := make(map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup)
+			gotChildren := make(map[fwk.EntityKey]sets.Set[fwk.EntityKey])
+			for k, cpgs := range s.compositePodGroupStates {
+				if cpgs.compositePodGroup != nil {
+					gotCPGs[k] = cpgs.compositePodGroup
+				}
+				if len(cpgs.children) > 0 {
+					gotChildren[k] = cpgs.children
+				}
+			}
+
+			if diff := cmp.Diff(tt.wantPGs, gotPGs); diff != "" {
+				t.Errorf("Unexpected podGroups (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantCPGs, gotCPGs); diff != "" {
+				t.Errorf("Unexpected compositePodGroups (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantChildren, gotChildren); diff != "" {
+				t.Errorf("Unexpected children (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSnapshot_RemoveGenericPodGroup(t *testing.T) {
+	pgLeaf := st.MakePodGroup().Name("pgLeaf").Namespace("ns1").ParentCompositePodGroup("cpgMid").Obj()
+	pgDirect := st.MakePodGroup().Name("pgDirect").Namespace("ns1").ParentCompositePodGroup("cpgRoot").Obj()
+	cpgMid := st.MakeCompositePodGroup().Name("cpgMid").Namespace("ns1").ParentCompositePodGroup("cpgRoot").Obj()
+	cpgRoot := st.MakeCompositePodGroup().Name("cpgRoot").Namespace("ns1").Obj()
+
+	pgLeafKey := fwk.PodGroupKey("ns1", "pgLeaf")
+	pgDirectKey := fwk.PodGroupKey("ns1", "pgDirect")
+	cpgMidKey := fwk.CompositePodGroupKey("ns1", "cpgMid")
+	cpgRootKey := fwk.CompositePodGroupKey("ns1", "cpgRoot")
+
+	podInPGLeaf := st.MakePod().Name("pLeaf").Namespace("ns1").UID("pLeaf").PodGroupName("pgLeaf").Obj()
+
+	tests := []struct {
+		name                     string
+		compositePodGroupEnabled bool
+		initialPods              []*v1.Pod
+		initialGPGs              []*fwk.GenericPodGroup
+		gpgToRemove              *fwk.GenericPodGroup
+		wantErr                  bool
+		wantPGs                  map[fwk.EntityKey]*schedulingv1beta1.PodGroup
+		wantCPGs                 map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup
+		wantChildren             map[fwk.EntityKey]sets.Set[fwk.EntityKey]
+		wantPGStatesExist        sets.Set[fwk.EntityKey]
+		wantCPGStatesExist       sets.Set[fwk.EntityKey]
+	}{
+		{
+			name:                     "remove non-existing podGroup returns error",
+			compositePodGroupEnabled: true,
+			initialGPGs: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pgDirect),
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+			},
+			gpgToRemove: fwk.NewGenericPodGroup(pgLeaf),
+			wantErr:     true,
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pgDirectKey: pgDirect,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgRootKey: sets.New(pgDirectKey),
+			},
+		},
+		{
+			name:                     "remove non-existing compositePodGroup returns error",
+			compositePodGroupEnabled: true,
+			initialGPGs: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pgDirect),
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+			},
+			gpgToRemove: fwk.NewGenericCompositePodGroup(cpgMid),
+			wantErr:     true,
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pgDirectKey: pgDirect,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgRootKey: sets.New(pgDirectKey),
+			},
+		},
+		{
+			name:                     "remove podGroup with parent removes it from parent's children list",
+			compositePodGroupEnabled: true,
+			initialGPGs: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pgLeaf),
+				fwk.NewGenericPodGroup(pgDirect),
+				fwk.NewGenericCompositePodGroup(cpgMid),
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+			},
+			gpgToRemove: fwk.NewGenericPodGroup(pgDirect),
+			wantErr:     false,
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pgLeafKey: pgLeaf,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgMidKey:  cpgMid,
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgRootKey: sets.New(cpgMidKey),
+				cpgMidKey:  sets.New(pgLeafKey),
+			},
+			wantPGStatesExist:  sets.New(pgLeafKey),
+			wantCPGStatesExist: sets.New(cpgMidKey, cpgRootKey),
+		},
+		{
+			name:                     "remove middle compositePodGroup removes it from parent's children list without losing its own children",
+			compositePodGroupEnabled: true,
+			initialGPGs: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pgLeaf),
+				fwk.NewGenericCompositePodGroup(cpgMid),
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+			},
+			gpgToRemove: fwk.NewGenericCompositePodGroup(cpgMid),
+			wantErr:     false,
+			wantPGs: map[fwk.EntityKey]*schedulingv1beta1.PodGroup{
+				pgLeafKey: pgLeaf,
+			},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgMidKey: sets.New(pgLeafKey),
+			},
+			wantPGStatesExist:  sets.New(pgLeafKey),
+			wantCPGStatesExist: sets.New(cpgMidKey, cpgRootKey),
+		},
+		{
+			name:                     "remove podGroup with member pods retains podGroupStateSnapshot without API object",
+			compositePodGroupEnabled: true,
+			initialPods:              []*v1.Pod{podInPGLeaf},
+			initialGPGs: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pgLeaf),
+				fwk.NewGenericCompositePodGroup(cpgMid),
+			},
+			gpgToRemove: fwk.NewGenericPodGroup(pgLeaf),
+			wantErr:     false,
+			wantPGs:     map[fwk.EntityKey]*schedulingv1beta1.PodGroup{},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgMidKey: cpgMid,
+			},
+			wantChildren: map[fwk.EntityKey]sets.Set[fwk.EntityKey]{
+				cpgRootKey: sets.New(cpgMidKey),
+			},
+			wantPGStatesExist:  sets.New(pgLeafKey),
+			wantCPGStatesExist: sets.New(cpgMidKey, cpgRootKey),
+		},
+		{
+			name:                     "remove podGroup when compositePodGroupEnabled is false",
+			compositePodGroupEnabled: false,
+			initialGPGs: []*fwk.GenericPodGroup{
+				fwk.NewGenericPodGroup(pgDirect),
+				fwk.NewGenericCompositePodGroup(cpgRoot),
+			},
+			gpgToRemove: fwk.NewGenericPodGroup(pgDirect),
+			wantErr:     false,
+			wantPGs:     map[fwk.EntityKey]*schedulingv1beta1.PodGroup{},
+			wantCPGs: map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup{
+				cpgRootKey: cpgRoot,
+			},
+			wantChildren:       map[fwk.EntityKey]sets.Set[fwk.EntityKey]{},
+			wantPGStatesExist:  sets.New[fwk.EntityKey](),
+			wantCPGStatesExist: sets.New(cpgRootKey),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                 true,
+				features.TopologyAwareWorkloadScheduling: tt.compositePodGroupEnabled,
+				features.CompositePodGroup:               tt.compositePodGroupEnabled,
+			})
+
+			s := NewEmptySnapshot()
+			s.genericWorkloadEnabled = true
+			s.compositePodGroupEnabled = tt.compositePodGroupEnabled
+			if len(tt.initialPods) > 0 {
+				s.podGroupStates = createPodGroupStates(tt.initialPods)
+			}
+			for _, gpg := range tt.initialGPGs {
+				if err := s.AddGenericPodGroup(gpg); err != nil {
+					t.Fatalf("Setup AddGenericPodGroups() failed: %v", err)
+				}
+			}
+
+			err := s.RemoveGenericPodGroup(tt.gpgToRemove)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("RemoveGenericPodGroup() error = %v, wantErr %v", err, tt.wantErr)
+			}
+
+			gotPGs := make(map[fwk.EntityKey]*schedulingv1beta1.PodGroup)
+			gotPGStatesExist := sets.New[fwk.EntityKey]()
+			for k, pgs := range s.podGroupStates {
+				gotPGStatesExist.Insert(k)
+				if pgs.podGroup != nil {
+					gotPGs[k] = pgs.podGroup
+				}
+			}
+
+			gotCPGs := make(map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup)
+			gotChildren := make(map[fwk.EntityKey]sets.Set[fwk.EntityKey])
+			gotCPGStatesExist := sets.New[fwk.EntityKey]()
+			for k, cpgs := range s.compositePodGroupStates {
+				gotCPGStatesExist.Insert(k)
+				if cpgs.compositePodGroup != nil {
+					gotCPGs[k] = cpgs.compositePodGroup
+				}
+				if len(cpgs.children) > 0 {
+					gotChildren[k] = cpgs.children
+				}
+			}
+
+			if diff := cmp.Diff(tt.wantPGs, gotPGs); diff != "" {
+				t.Errorf("Unexpected podGroups (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantCPGs, gotCPGs); diff != "" {
+				t.Errorf("Unexpected compositePodGroups (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantChildren, gotChildren); diff != "" {
+				t.Errorf("Unexpected children (-want, +got):\n%s", diff)
+			}
+			if tt.wantPGStatesExist != nil {
+				if diff := cmp.Diff(tt.wantPGStatesExist, gotPGStatesExist); diff != "" {
+					t.Errorf("Unexpected podGroupStates keys (-want, +got):\n%s", diff)
+				}
+			}
+			if tt.wantCPGStatesExist != nil {
+				if diff := cmp.Diff(tt.wantCPGStatesExist, gotCPGStatesExist); diff != "" {
+					t.Errorf("Unexpected compositePodGroupStates keys (-want, +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+func TestSnapshot_PodGroupMembers(t *testing.T) {
+	makePod := func(name, podGroup string) *v1.Pod {
+		return st.MakePod().Namespace("ns").Name(name).UID(name).PodGroupName(podGroup).Obj()
+	}
+	makeAssignedPod := func(name, podGroup string) *v1.Pod {
+		return st.MakePod().Namespace("ns").Name(name).UID(name).PodGroupName(podGroup).Node("node1").Obj()
+	}
+	// withLabel adds a label to the pod, e.g. to update the pod without binding it.
+	withLabel := func(pod *v1.Pod) *v1.Pod {
+		pod.Labels = map[string]string{"foo": "bar"}
+		return pod
+	}
+	makePG := func(name string) *schedulingv1beta1.PodGroup {
+		return st.MakePodGroup().Namespace("ns").Name(name).Obj()
+	}
+	// makePGState returns a pod group state with the given PodGroup object (nil for none) and pods.
+	makePGState := func(pg *schedulingv1beta1.PodGroup, pods ...*v1.Pod) *podGroupStateSnapshot {
+		pgs := &podGroupStateSnapshot{podGroupStateData: newPodGroupStateData()}
+		pgs.podGroup = pg
+		for _, pod := range pods {
+			pgs.addPod(pod)
+		}
+		return pgs
+	}
+
+	tests := []struct {
+		name                   string
+		disableGenericWorkload bool
+		initialPods            []*v1.Pod
+		initialPodGroups       []*schedulingv1beta1.PodGroup
+		action                 func(s *Snapshot) error
+		wantErr                bool
+		// wantPodGroupStates maps pod group names to their expected states.
+		wantPodGroupStates map[string]*podGroupStateSnapshot
+	}{
+		{
+			name:             "add unscheduled pod to existing pod group state",
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.AddPodGroupMember(makePod("p1", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:        "add assigned pod to pod group state without PodGroup object",
+			initialPods: []*v1.Pod{makePod("p1", "pg1")},
+			action: func(s *Snapshot) error {
+				return s.AddPodGroupMember(makeAssignedPod("p2", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(nil, makePod("p1", "pg1"), makeAssignedPod("p2", "pg1")),
+			},
+		},
+		{
+			name: "add pod creates missing pod group state",
+			action: func(s *Snapshot) error {
+				return s.AddPodGroupMember(makePod("p1", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(nil, makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "add pod already in its pod group state returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.AddPodGroupMember(makeAssignedPod("p1", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "add pod with empty UID returns error",
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.AddPodGroupMember(st.MakePod().Namespace("ns").Name("p1").PodGroupName("pg1").Obj())
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1")),
+			},
+		},
+		{
+			name:             "add pod without pod group returns error",
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.AddPodGroupMember(st.MakePod().Namespace("ns").Name("p1").UID("p1").Obj())
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1")),
+			},
+		},
+		{
+			name:                   "add pod with GenericWorkload disabled returns error",
+			disableGenericWorkload: true,
+			initialPodGroups:       []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.AddPodGroupMember(makePod("p1", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1")),
+			},
+		},
+		{
+			name:             "update binds unscheduled pod",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1"), makePod("p2", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makePod("p1", "pg1"), makeAssignedPod("p1", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makeAssignedPod("p1", "pg1"), makePod("p2", "pg1")),
+			},
+		},
+		{
+			name:             "update unscheduled pod without binding",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makePod("p1", "pg1"), withLabel(makePod("p1", "pg1")))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), withLabel(makePod("p1", "pg1"))),
+			},
+		},
+		{
+			name:             "update assigned pod",
+			initialPods:      []*v1.Pod{makeAssignedPod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makeAssignedPod("p1", "pg1"), withLabel(makeAssignedPod("p1", "pg1")))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), withLabel(makeAssignedPod("p1", "pg1"))),
+			},
+		},
+		{
+			name:             "update with old pod of a different pod returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1"), makePod("p2", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makePod("p2", "pg1"), makeAssignedPod("p1", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1"), makePod("p2", "pg1")),
+			},
+		},
+		{
+			name:             "update with old pod of another pod group returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg2")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1"), makePG("pg2")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makePod("p1", "pg1"), makeAssignedPod("p1", "pg2"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1")),
+				"pg2": makePGState(makePG("pg2"), makePod("p1", "pg2")),
+			},
+		},
+		{
+			name:             "update with old pod node not matching stored pod returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makeAssignedPod("p1", "pg1"), withLabel(makeAssignedPod("p1", "pg1")))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "update unbinding assigned pod returns error",
+			initialPods:      []*v1.Pod{makeAssignedPod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makeAssignedPod("p1", "pg1"), makePod("p1", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makeAssignedPod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "update moving assigned pod to another node returns error",
+			initialPods:      []*v1.Pod{makeAssignedPod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				movedPod := st.MakePod().Namespace("ns").Name("p1").UID("p1").PodGroupName("pg1").Node("node2").Obj()
+				return s.UpdatePodGroupMember(makeAssignedPod("p1", "pg1"), movedPod)
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makeAssignedPod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "update pod missing from its pod group state returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makePod("p2", "pg1"), makeAssignedPod("p2", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "update moving pod to another pod group returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1"), makePG("pg2")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makePod("p1", "pg1"), makePod("p1", "pg2"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+				"pg2": makePGState(makePG("pg2")),
+			},
+		},
+		{
+			name:                   "update pod with GenericWorkload disabled returns error",
+			disableGenericWorkload: true,
+			initialPods:            []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups:       []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.UpdatePodGroupMember(makePod("p1", "pg1"), makeAssignedPod("p1", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "remove pod keeps pod group state with remaining pods",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1"), makePod("p2", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.RemovePodGroupMember(makePod("p1", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p2", "pg1")),
+			},
+		},
+		{
+			name:             "remove assigned pod",
+			initialPods:      []*v1.Pod{makeAssignedPod("p1", "pg1"), makePod("p2", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.RemovePodGroupMember(makeAssignedPod("p1", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p2", "pg1")),
+			},
+		},
+		{
+			name:             "remove last pod keeps pod group state with PodGroup object",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.RemovePodGroupMember(makePod("p1", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1")),
+			},
+		},
+		{
+			name:        "remove last pod deletes pod group state without PodGroup object",
+			initialPods: []*v1.Pod{makePod("p1", "pg1"), makePod("p2", "pg2")},
+			action: func(s *Snapshot) error {
+				return s.RemovePodGroupMember(makePod("p1", "pg1"))
+			},
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg2": makePGState(nil, makePod("p2", "pg2")),
+			},
+		},
+		{
+			name:             "remove pod missing from its pod group state returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.RemovePodGroupMember(makePod("p2", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:             "remove pod of unknown pod group returns error",
+			initialPods:      []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.RemovePodGroupMember(makePod("p2", "pg2"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
+			},
+		},
+		{
+			name:                   "remove pod with GenericWorkload disabled returns error",
+			disableGenericWorkload: true,
+			initialPods:            []*v1.Pod{makePod("p1", "pg1")},
+			initialPodGroups:       []*schedulingv1beta1.PodGroup{makePG("pg1")},
+			action: func(s *Snapshot) error {
+				return s.RemovePodGroupMember(makePod("p1", "pg1"))
+			},
+			wantErr: true,
+			wantPodGroupStates: map[string]*podGroupStateSnapshot{
+				"pg1": makePGState(makePG("pg1"), makePod("p1", "pg1")),
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			logger, _ := ktesting.NewTestContext(t)
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.GenericWorkload: true,
-			})
-			s := NewTestSnapshotWithPodGroups(tt.initialPods, tt.initialNodes, tt.initialPodGroups)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+			s := NewTestSnapshotWithPodGroups(tt.initialPods, nil, tt.initialPodGroups, nil)
+			// Disable GenericWorkload only after the initial pod group states are created from the pods.
+			s.genericWorkloadEnabled = !tt.disableGenericWorkload
 
-			// Store original state for deep verification
-			origNodeInfoMap, origNodeInfoList, origAffinityList, origAntiAffinityList, origUsedPVCRefCounts, origPGStates := simplifySnapshot(s)
-
-			err := s.StartMutations()
-			if err != nil {
-				t.Fatalf("failed to start mutation: %v", err)
+			err := tt.action(s)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Unexpected error: %v, wantErr: %v", err, tt.wantErr)
 			}
 
-			for _, op := range tt.operations {
-				nodeName := op.nodeName
-				if nodeName == "" {
-					nodeName = op.pod.Spec.NodeName
-				}
-				switch op.opType {
-				case "add":
-					podInfo, _ := framework.NewPodInfo(op.pod)
-					err := s.AddPod(podInfo, nodeName)
-					if op.expectErr {
-						if err == nil {
-							t.Fatalf("expected error adding pod, got nil")
-						}
-					} else if err != nil {
-						t.Fatalf("unexpected error adding pod: %v", err)
-					}
-				case "remove":
-					err := s.RemovePod(logger, op.pod, nodeName)
-					if op.expectErr {
-						if err == nil {
-							t.Fatalf("expected error removing pod, got nil")
-						}
-					} else if err != nil {
-						t.Fatalf("unexpected error removing pod: %v", err)
-					}
-				default:
-					t.Fatalf("unknown operation type %q", op.opType)
-				}
+			want := make(map[fwk.EntityKey]*podGroupStateSnapshot, len(tt.wantPodGroupStates))
+			for name, pgs := range tt.wantPodGroupStates {
+				want[fwk.PodGroupKey("ns", name)] = pgs
 			}
-
-			if tt.expectedMissingNodes != nil {
-				for _, nodeName := range tt.expectedMissingNodes {
-					_, err := s.Get(nodeName)
-					if err == nil {
-						t.Errorf("expected node %s to be missing, but it exists", nodeName)
-					}
-				}
-			}
-
-			// Verify state during mutation
-			affNodes, _ := s.HavePodsWithAffinityList()
-			if len(affNodes) != tt.expectedAffinityNodes {
-				t.Errorf("expected %d nodes with affinity, got %d", tt.expectedAffinityNodes, len(affNodes))
-			}
-
-			antiAffNodes, _ := s.HavePodsWithRequiredAntiAffinityList()
-			if len(antiAffNodes) != tt.expectedAntiAffNodes {
-				t.Errorf("expected %d nodes with anti-affinity, got %d", tt.expectedAntiAffNodes, len(antiAffNodes))
-			}
-
-			if tt.expectedPVCCount != nil {
-				if diff := cmp.Diff(tt.expectedPVCCount, s.usedPVCRefCounts); diff != "" {
-					t.Errorf("usedPVCRefCounts mismatch (-want +got):\n%s", diff)
-				}
-			}
-
-			if tt.expectedPodGroups != nil {
-				_, _, _, _, _, gotPGStates := simplifySnapshot(s)
-				if diff := cmp.Diff(tt.expectedPodGroups, gotPGStates); diff != "" {
-					t.Errorf("podGroupStates mismatch (-want +got):\n%s", diff)
-				}
-			}
-
-			// Verify visibility in Get()
-			if tt.expectedPodsOnNode != nil {
-				for nodeName, expectedPods := range tt.expectedPodsOnNode {
-					nodeInfo, err := s.Get(nodeName)
-					if err != nil {
-						t.Fatalf("unexpected error getting node %s: %v", nodeName, err)
-					}
-					podsOnNode := make([]string, 0, len(nodeInfo.GetPods()))
-					for _, p := range nodeInfo.GetPods() {
-						podsOnNode = append(podsOnNode, p.GetPod().Name)
-					}
-					if len(podsOnNode) == 0 {
-						podsOnNode = []string{}
-					}
-					if len(expectedPods) == 0 {
-						expectedPods = []string{}
-					}
-					if diff := cmp.Diff(expectedPods, podsOnNode); diff != "" {
-						t.Errorf("unexpected pods on node %s: (-want +got):\n%s", nodeName, diff)
-					}
-				}
-			}
-
-			err = s.EndMutations()
-			if err != nil {
-				t.Fatalf("failed to end mutation: %v", err)
-			}
-
-			// Verify state is reverted
-			postRestoreNodeInfoMap, postRestoreNodeInfoList, postRestoreAffinityList, postRestoreAntiAffinityList, postRestoreUsedPVCRefCounts, postRestorePGStates := simplifySnapshot(s)
-
-			if diff := cmp.Diff(origNodeInfoMap, postRestoreNodeInfoMap); diff != "" {
-				t.Errorf("nodeInfoMap mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origNodeInfoList, postRestoreNodeInfoList); diff != "" {
-				t.Errorf("nodeInfoList mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origAffinityList, postRestoreAffinityList); diff != "" {
-				t.Errorf("havePodsWithAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origAntiAffinityList, postRestoreAntiAffinityList); diff != "" {
-				t.Errorf("havePodsWithRequiredAntiAffinityNodeInfoList mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origUsedPVCRefCounts, postRestoreUsedPVCRefCounts); diff != "" {
-				t.Errorf("usedPVCRefCounts mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(origPGStates, postRestorePGStates); diff != "" {
-				t.Errorf("podGroupStates mismatch (-want +got):\n%s", diff)
+			if diff := cmp.Diff(want, s.podGroupStates, podGroupStateCmpOpts...); diff != "" {
+				t.Errorf("Unexpected pod group states (-want, +got):\n%s", diff)
 			}
 		})
 	}

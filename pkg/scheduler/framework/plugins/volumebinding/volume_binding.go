@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -71,6 +72,7 @@ func (d *stateData) Clone() fwk.StateData {
 // In the Filter phase, pod binding cache is created for the pod and used in
 // Reserve and PreBind phases.
 type VolumeBinding struct {
+	fh          fwk.Handle
 	Binder      SchedulerVolumeBinder
 	PVCLister   corelisters.PersistentVolumeClaimLister
 	classLister storagelisters.StorageClassLister
@@ -86,6 +88,7 @@ var _ fwk.PreScorePlugin = &VolumeBinding{}
 var _ fwk.ScorePlugin = &VolumeBinding{}
 var _ fwk.EnqueueExtensions = &VolumeBinding{}
 var _ fwk.SignPlugin = &VolumeBinding{}
+var _ io.Closer = &VolumeBinding{}
 
 // Name is the name of the plugin used in Registry and configurations.
 const Name = names.VolumeBinding
@@ -261,9 +264,12 @@ func (pl *VolumeBinding) isSchedulableAfterCSIStorageCapacityChange(logger klog.
 		"volumeLimit(old)", oldLimit,
 	)
 
-	if newLimit != nil && (oldLimit == nil || newLimit.Value() > oldLimit.Value()) {
-		logger.V(5).Info("VolumeLimit was increased, which could make a Pod schedulable")
-		return fwk.Queue, nil
+	if newLimit != nil {
+		newLimitCopy := *newLimit
+		if oldLimit == nil || newLimitCopy.Cmp(*oldLimit) > 0 {
+			logger.V(5).Info("VolumeLimit was increased, which could make a Pod schedulable")
+			return fwk.Queue, nil
+		}
 	}
 
 	logger.V(5).Info("CSIStorageCapacity was updated, but it doesn't make this pod schedulable")
@@ -490,7 +496,8 @@ func (pl *VolumeBinding) Score(ctx context.Context, cs fwk.CycleState, pod *v1.P
 	} else {
 		// group dynamic binding volumes by storage class
 		for _, provision := range podVolumes.DynamicProvisions {
-			if provision.NodeCapacity == nil {
+			capacity, ok := provision.AvailableCapacity()
+			if !ok {
 				continue
 			}
 			class := *provision.PVC.Spec.StorageClassName
@@ -503,7 +510,7 @@ func (pl *VolumeBinding) Score(ctx context.Context, cs fwk.CycleState, pod *v1.P
 			// The following line cannot be +=. For example, if a Pod requests two 50GB volumes from
 			// a StorageClass with 100GB of capacity on a node, this part of the code will be executed twice.
 			// In that case, using += would incorrectly set classResources[class].Capacity to 200GB.
-			classResources[class].Capacity = provision.NodeCapacity.Capacity.Value()
+			classResources[class].Capacity = capacity
 			requestedQty := provision.PVC.Spec.Resources.Requests[v1.ResourceName(v1.ResourceStorage)]
 			classResources[class].Requested += requestedQty.Value()
 		}
@@ -578,6 +585,14 @@ func (pl *VolumeBinding) PreBind(ctx context.Context, cs fwk.CycleState, pod *v1
 	if !ok {
 		return fwk.AsStatus(fmt.Errorf("%w %q", errNoPodVolumeForNode, nodeName))
 	}
+	// Unreserve only reverts assumed cache state, not the API updates below.
+	// Once binding starts, preemption must delete the pod instead of canceling
+	// its binding cycle so that generic ephemeral volumes can be reclaimed.
+	if pl.fh != nil {
+		if bindingPod := pl.fh.GetPodInPreBind(pod.UID); bindingPod != nil && !bindingPod.MarkPrebound() {
+			return fwk.AsStatus(context.Cause(ctx))
+		}
+	}
 	logger := klog.FromContext(ctx)
 	logger.V(5).Info("Trying to bind volumes for pod", "pod", klog.KObj(pod))
 	err = pl.Binder.BindPodVolumes(ctx, pod, podVolumes)
@@ -602,6 +617,15 @@ func (pl *VolumeBinding) Unreserve(ctx context.Context, cs fwk.CycleState, pod *
 		return
 	}
 	pl.Binder.RevertAssumedPodVolumes(podVolumes)
+}
+
+// Close releases resources held by the plugin's volume binder, such as
+// PV and PVC informer event handlers.
+func (pl *VolumeBinding) Close() error {
+	if closer, ok := pl.Binder.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // New initializes a new plugin and returns it.
@@ -643,6 +667,7 @@ func New(ctx context.Context, plArgs runtime.Object, fh fwk.Handle, fts feature.
 		scorer = buildScorerFunction(shape)
 	}
 	return &VolumeBinding{
+		fh:          fh,
 		Binder:      binder,
 		PVCLister:   pvcInformer.Lister(),
 		classLister: storageClassInformer.Lister(),

@@ -25,8 +25,10 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
 	"google.golang.org/grpc"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -43,7 +45,6 @@ import (
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/etcd3/metrics"
-	"k8s.io/apiserver/pkg/storage/etcd3/testserver"
 	etcdfeature "k8s.io/apiserver/pkg/storage/feature"
 	storagetesting "k8s.io/apiserver/pkg/storage/testing"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -55,8 +56,27 @@ import (
 
 func TestWatch(t *testing.T) {
 	t.Run("Watch", func(t *testing.T) {
-		ctx, store, _ := testSetup(t)
+		ctx, store, _ := testSetup(t, withReverseKeyFunc(storagetesting.PodReverseKeyFunc("/pods", true)))
 		storagetesting.RunTestWatch(ctx, t, store)
+	})
+	t.Run("WatchWithoutPrevKVRootPrefix", func(t *testing.T) {
+		ctx, store, client := testSetup(t, withPrefix("/"), withResourcePrefix("/pods"), withReverseKeyFunc(storagetesting.PodReverseKeyFunc("/pods", true)))
+		recorder := storagetesting.NewWatchRecorder(client.Watcher)
+		client.Watcher = recorder
+		storagetesting.RunTestWatchDeleteEventObjectHaveLatestRV(ctx, t, store, true, true, recorder)
+	})
+	t.Run("WatchWithoutPrevKVClusterScoped", func(t *testing.T) {
+		ctx, store, client := testSetup(t, withPrefix("/custom/prefix"), withResourcePrefix("/pods"), withReverseKeyFunc(storagetesting.PodReverseKeyFunc("/pods", false)))
+		recorder := storagetesting.NewWatchRecorder(client.Watcher)
+		client.Watcher = recorder
+		storagetesting.RunTestWatchDeleteEventObjectHaveLatestRV(ctx, t, store, false, true, recorder)
+	})
+	t.Run("WatchWithoutPrevKVReverseError", func(t *testing.T) {
+		wantErr := errors.New("invalid resource key")
+		ctx, store, _ := testSetup(t, withPrefix("/registry"), withReverseKeyFunc(func(string) (string, string, error) {
+			return "", "", wantErr
+		}))
+		storagetesting.RunTestWatchWithoutPrevKVReverseError(ctx, t, store, wantErr)
 	})
 	t.Run("ClusterScopedWatch", func(t *testing.T) {
 		ctx, store, _ := testSetup(t)
@@ -69,6 +89,10 @@ func TestWatch(t *testing.T) {
 	t.Run("DeleteTriggerWatch", func(t *testing.T) {
 		ctx, store, _ := testSetup(t)
 		storagetesting.RunTestDeleteTriggerWatch(ctx, t, store)
+	})
+	t.Run("WatchMultiKeyTransaction", func(t *testing.T) {
+		ctx, store, client := testSetup(t)
+		storagetesting.RunTestWatchMultiKeyTransaction(ctx, t, store, client.Client)
 	})
 	t.Run("WatchFromZero", func(t *testing.T) {
 		ctx, store, client := testSetup(t)
@@ -96,28 +120,29 @@ func TestWatch(t *testing.T) {
 	})
 	t.Run("WatchDeleteEventObjectHaveLatestRV", func(t *testing.T) {
 		ctx, store, _ := testSetup(t)
-		storagetesting.RunTestWatchDeleteEventObjectHaveLatestRV(ctx, t, store)
+		storagetesting.RunTestWatchDeleteEventObjectHaveLatestRV(ctx, t, store, true, false, nil)
 	})
 	t.Run("WatchInitializationSignal", func(t *testing.T) {
 		ctx, store, _ := testSetup(t)
 		storagetesting.RunTestWatchInitializationSignal(ctx, t, store)
 	})
 	t.Run("ProgressNotify", func(t *testing.T) {
-		clusterConfig := testserver.NewTestConfig(t)
-		clusterConfig.WatchProgressNotifyInterval = time.Second
-		ctx, store, client := testSetup(t, withClientConfig(clusterConfig))
+		ctx, store, client := testSetup(t, withClientConfig(func(clusterConfig *embed.Config) {
+			clusterConfig.WatchProgressNotifyInterval = time.Second
+		}))
 
 		storagetesting.RunOptionalTestProgressNotify(ctx, t, store, increaseRVFunc(client.Client))
 	})
 	t.Run("WatchWithUnsafeDelete", func(t *testing.T) {
 		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.AllowUnsafeMalformedObjectDeletion, true)
 		ctx, store, _ := testSetup(t)
-		storagetesting.RunTestWatchWithUnsafeDelete(ctx, t, &storeWithCorruptedTransformer{store})
+		corruptErr := &corruptObjectError{err: fmt.Errorf("bits flipped"), errType: untransformable}
+		storagetesting.RunTestWatchWithUnsafeDelete(ctx, t, &storeWithTransformerOverride{Interface: store, store: store}, corruptErr)
 	})
 	t.Run("WatchDispatchBookmarkEvents", func(t *testing.T) {
-		clusterConfig := testserver.NewTestConfig(t)
-		clusterConfig.WatchProgressNotifyInterval = time.Second
-		ctx, store, _ := testSetup(t, withClientConfig(clusterConfig))
+		ctx, store, _ := testSetup(t, withClientConfig(func(clusterConfig *embed.Config) {
+			clusterConfig.WatchProgressNotifyInterval = time.Second
+		}))
 
 		storagetesting.RunTestWatchDispatchBookmarkEvents(ctx, t, store, false)
 	})
@@ -151,6 +176,10 @@ func TestWatch(t *testing.T) {
 		ctx, store, _ := testSetup(t)
 		storagetesting.RunWatchErrorIsBlockingFurtherEvents(ctx, t, &storeWithPrefixTransformer{store})
 	})
+	t.Run("WatchResync", func(t *testing.T) {
+		ctx, store, client := testSetup(t)
+		storagetesting.RunTestWatchResync(ctx, t, store, false, false, compactStorage(store, client.Client), nil, nil)
+	})
 }
 
 // =======================================================================
@@ -178,6 +207,30 @@ func TestWatchErrorIncorrectConfiguration(t *testing.T) {
 			requestOpts: storage.ListOptions{ProgressNotify: true},
 			expectedErr: apierrors.NewInternalError(errors.New("progressNotify for watch is unsupported by the etcd storage because no newFunc was provided")),
 		},
+		{
+			name: "watch without previous values requires an object constructor",
+			setupFn: func(opts *setupOptions) {
+				opts.newFunc = nil
+				opts.reverseKeyFunc = storagetesting.PodReverseKeyFunc("/pods", true)
+			},
+			requestOpts: storage.ListOptions{WatchWithoutPrevKV: true, Predicate: storage.Everything},
+			expectedErr: apierrors.NewInternalError(errors.New("watchWithoutPrevKV requires a newFunc")),
+		},
+		{
+			name:        "watch without previous values requires a reverse key function",
+			setupFn:     func(opts *setupOptions) { opts.reverseKeyFunc = nil },
+			requestOpts: storage.ListOptions{WatchWithoutPrevKV: true, Predicate: storage.Everything},
+			expectedErr: apierrors.NewInternalError(errors.New("watchWithoutPrevKV requires a reverseKeyFunc")),
+		},
+		{
+			name: "watch without previous values requires both functions",
+			setupFn: func(opts *setupOptions) {
+				opts.newFunc = nil
+				opts.reverseKeyFunc = nil
+			},
+			requestOpts: storage.ListOptions{WatchWithoutPrevKV: true, Predicate: storage.Everything},
+			expectedErr: apierrors.NewInternalError(errors.New("watchWithoutPrevKV requires a newFunc")),
+		},
 	}
 	for _, scenario := range scenarios {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -197,6 +250,9 @@ func TestWatchErrorIncorrectConfiguration(t *testing.T) {
 			}
 			if err.Error() != scenario.expectedErr.Error() {
 				t.Fatalf("unexpected err = %v, expected = %v", err, scenario.expectedErr)
+			}
+			if !apierrors.IsInternalError(err) {
+				t.Fatalf("expected an internal error, got %v", err)
 			}
 		})
 	}
@@ -318,6 +374,8 @@ func TestWatchChanSync(t *testing.T) {
 					0,
 					true,
 					false,
+					false,
+					false,
 					storage.Everything)
 
 				sync := w.syncPaginated
@@ -338,7 +396,7 @@ func TestWatchChanSync(t *testing.T) {
 				eventsReceived := 0
 				for event := range w.incomingEventChan {
 					eventsReceived++
-					storagetesting.ExpectContains(t, "incorrect list pods", initList, event.key)
+					storagetesting.ExpectContains(t, "incorrect list pods", initList, string(event.key))
 				}
 
 				if eventsReceived != testCase.expectEventCount {
@@ -378,7 +436,7 @@ func TestWatchChanSyncStreamMatchesPaginated(t *testing.T) {
 	if len(stream) != len(want) {
 		t.Errorf("syncStreamRecursive queued %d events, expected %d", len(stream), len(want))
 	}
-	if diff := cmp.Diff(paginated, stream, cmp.AllowUnexported(event{})); diff != "" {
+	if diff := cmp.Diff(paginated, stream, cmp.AllowUnexported(event{}), cmpopts.IgnoreFields(event{}, "recordTime")); diff != "" {
 		t.Errorf("syncStreamRecursive and syncPaginated queued different events (-paginated +stream):\n%s", diff)
 	}
 }
@@ -404,7 +462,7 @@ func TestWatchChanSyncStreamFallsBackToPaginated(t *testing.T) {
 	kvWrapper.streamKV = unimplementedRangeStreamKV()
 	store.client.KV = kvWrapper
 
-	w := store.watcher.createWatchChan(origCtx, "/pods/", 0, true, false, storage.Everything)
+	w := store.watcher.createWatchChan(origCtx, "/pods/", 0, true, false, false, false, storage.Everything)
 
 	if err := w.sync(); err != nil {
 		t.Fatalf("sync failed: %v", err)
@@ -424,7 +482,7 @@ func TestWatchChanSyncStreamFallsBackToPaginated(t *testing.T) {
 	eventsReceived := 0
 	for event := range w.incomingEventChan {
 		eventsReceived++
-		storagetesting.ExpectContains(t, "incorrect list pods", initList, event.key)
+		storagetesting.ExpectContains(t, "incorrect list pods", initList, string(event.key))
 	}
 	if eventsReceived != len(initList) {
 		t.Errorf("Unexpected number of events: %v, expected: %v", eventsReceived, len(initList))
@@ -433,14 +491,14 @@ func TestWatchChanSyncStreamFallsBackToPaginated(t *testing.T) {
 
 func drainSync(t *testing.T, store *store, ctx context.Context, sync func(*watchChan) error) map[string]*event {
 	t.Helper()
-	wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, storage.Everything)
+	wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, false, false, storage.Everything)
 	if err := sync(wc); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(wc.incomingEventChan)
 	out := map[string]*event{}
 	for e := range wc.incomingEventChan {
-		out[e.key] = e
+		out[string(e.key)] = e
 	}
 	return out
 }
@@ -469,14 +527,14 @@ func TestWatchChanSyncStreamCompactionError(t *testing.T) {
 	legacyregistry.Reset()
 	t.Cleanup(legacyregistry.Reset)
 
-	wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, storage.Everything)
+	wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, false, false, storage.Everything)
 	if err := wc.syncStreamRecursive(); !apierrors.IsResourceExpired(err) {
 		t.Fatalf("expected ResourceExpired from a compacted revision, got %T %v", err, err)
 	}
 
-	expected := `# HELP etcd_request_errors_total [ALPHA] Etcd failed request counts for each operation and object type.
+	expected := `# HELP etcd_request_errors_total [ALPHA] Etcd failed request counts for each operation and object type. Reason response to grpc status, or transaction conflict.
 # TYPE etcd_request_errors_total counter
-etcd_request_errors_total{group="",operation="listStream",resource="pods"} 1
+etcd_request_errors_total{group="",operation="listStream",reason="OutOfRange",resource="pods"} 1
 `
 	if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(expected), "etcd_request_errors_total"); err != nil {
 		t.Error(err)
@@ -496,7 +554,7 @@ func TestWatchChanSyncStreamMetrics(t *testing.T) {
 		legacyregistry.Reset()
 		t.Cleanup(legacyregistry.Reset)
 
-		wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, storage.Everything)
+		wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, false, false, storage.Everything)
 		if err := wc.syncStreamRecursive(); err != nil {
 			t.Fatal(err)
 		}
@@ -519,7 +577,7 @@ etcd_requests_total{group="",operation="listStream",resource="pods"} 1
 		legacyregistry.Reset()
 		t.Cleanup(legacyregistry.Reset)
 
-		wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, storage.Everything)
+		wc := store.watcher.createWatchChan(ctx, "/pods/", 0, true, false, false, false, storage.Everything)
 		err := wc.syncStreamRecursive()
 		if grpcstatus.Code(err) != grpccodes.Unimplemented {
 			t.Fatalf("expected Unimplemented error, got %v", err)

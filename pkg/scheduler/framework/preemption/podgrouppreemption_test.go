@@ -18,15 +18,17 @@ package preemption
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"strconv"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	v1 "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
-	schedulingapi "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,6 +37,7 @@ import (
 	"k8s.io/client-go/informers"
 	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	componentmetrics "k8s.io/component-base/metrics"
 	"k8s.io/klog/v2/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
@@ -43,11 +46,12 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/parallelize"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
+	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
-	"k8s.io/kubernetes/pkg/scheduler/util"
 )
 
 type mockFilterPlugin struct {
@@ -76,7 +80,13 @@ func (m *mockFilterPlugin) Filter(ctx context.Context, state fwk.CycleState, pod
 			break
 		}
 	}
-	currentNodeSize := 0
+	for _, extra := range framework.GetExtraNodeAllocatableResources(state, nodeInfo.Node().Name) {
+		// The mock has one dimension, so CPU cores of the pod level entry stand in for extra node allocatable resources.
+		if extra.ContainerName == "" {
+			newPodCapacity += int(extra.Requests.Cpu().Value())
+		}
+	}
+	currentNodeSize := int(nodeInfo.GetRequested().GetMilliCPU() / 1000)
 	for _, p := range nodeInfo.GetPods() {
 		currentNodeSize += getCapacity(p.GetPod())
 	}
@@ -97,52 +107,96 @@ type nodeCapacity struct {
 
 var _ fwk.FilterPlugin = &mockFilterPlugin{}
 
-type mockPodGroupLister struct {
-	podGroups map[string]*schedulingapi.PodGroup
+func makePodGroupPreemptor(pg *schedulingv1beta1.PodGroup, pods []*v1.Pod) fwk.PodGroupInfo {
+	return makePodGroupPreemptorWithPreemptionPolicy(pg, pods, v1.PreemptLowerPriority)
 }
 
-func (m *mockPodGroupLister) Get(namespace, name string) (*schedulingapi.PodGroup, error) {
-	if pg, ok := m.podGroups[name]; ok {
-		return pg, nil
+func makePodGroupPreemptorWithPreemptionPolicy(pg *schedulingv1beta1.PodGroup, pods []*v1.Pod, policy v1.PreemptionPolicy) fwk.PodGroupInfo {
+	pgCopy := pg.DeepCopy()
+	pgPolicy := schedulingv1beta1.PreemptionPolicy(policy)
+	pgCopy.Spec.PreemptionPolicy = &pgPolicy
+	return tf.NewLeafPodGroupInfo(pgCopy, pods...)
+}
+
+type mockPreemptionManager struct {
+	fwk.PreemptionManager
+	fwk.PreemptionExecutor
+
+	reprieveFilter          fwk.ReprieveFilter
+	returnNilReprieveFilter bool
+	candidate               fwk.PreemptionCandidate
+}
+
+func (m *mockPreemptionManager) Executor() fwk.PreemptionExecutor {
+	return m
+}
+
+func (m *mockPreemptionManager) NewReprieveFilter(ctx context.Context, allVictims []fwk.PreemptionVictim) fwk.ReprieveFilter {
+	if m.returnNilReprieveFilter {
+		return nil
 	}
-	return nil, fmt.Errorf("pod group %s not found", name)
-}
-
-func makePodGroupPreemptor(pg *schedulingapi.PodGroup, pods []*v1.Pod) *podGroupPreemptor {
-	return makePodGroupPreemptorWithPreemptionPolicy(pg, pods, schedulingapi.PreemptLowerPriority)
-}
-
-func makePodGroupPreemptorWithPreemptionPolicy(pg *schedulingapi.PodGroup, pods []*v1.Pod, policy schedulingapi.PreemptionPolicy) *podGroupPreemptor {
-	return &podGroupPreemptor{
-		priority:         util.PodGroupPriority(pg),
-		pods:             pods,
-		podGroup:         pg,
-		preemptionPolicy: policy,
+	if m.reprieveFilter != nil {
+		return m.reprieveFilter
 	}
+	return m.PreemptionManager.NewReprieveFilter(ctx, allVictims)
 }
 
-func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
+func (m *mockPreemptionManager) ActuatePodGroupPreemption(_ context.Context, candidate fwk.PreemptionCandidate, _ fwk.PodGroupInfo, _ string) *fwk.Status {
+	m.candidate = candidate
+	return nil
+}
+
+type maxReprievesFilter struct {
+	remainingReprieves        int
+	shouldAttemptReprievalErr error
+	onReprievedErr            error
+}
+
+func (f *maxReprievesFilter) ShouldAttemptReprieval(_ context.Context, _ fwk.PreemptionVictim) (bool, error) {
+	if f.shouldAttemptReprievalErr != nil {
+		return false, f.shouldAttemptReprievalErr
+	}
+	return f.remainingReprieves > 0, nil
+}
+
+func (f *maxReprievesFilter) OnVictimReprieved(_ context.Context, _ fwk.PreemptionVictim) error {
+	if f.onReprievedErr != nil {
+		return f.onReprievedErr
+	}
+	f.remainingReprieves--
+	return nil
+}
+
+func TestPodGroupEvaluator_Preempt_Victims(t *testing.T) {
 	tests := []struct {
-		name            string
-		nodes           []*v1.Node
-		initPods        []*v1.Pod
-		initPodGroups   []*schedulingapi.PodGroup
-		preemptor       *podGroupPreemptor
-		pdbs            []*policy.PodDisruptionBudget
-		nodeCapacities  []nodeCapacity
-		expectedVictims []string
-		expectedStatus  *fwk.Status
+		name          string
+		nodes         []*v1.Node
+		initPods      []*v1.Pod
+		initPodGroups []*schedulingv1beta1.PodGroup
+		// initCompositePodGroups enables the CompositePodGroup feature gate when set.
+		initCompositePodGroups  []*schedulingv1beta1.CompositePodGroup
+		preemptor               fwk.PodGroupInfo
+		pdbs                    []*policy.PodDisruptionBudget
+		nodeCapacities          []nodeCapacity
+		reprieveFilter          fwk.ReprieveFilter
+		returnNilReprieveFilter bool
+		expectedVictims         []string
+		expectedStatus          *fwk.Status
+		// expectedDisruptions is the number of evicted preemption units per victim type.
+		expectedDisruptions          map[fwk.EntityKeyType]int
+		expectedNumPDBViolations     int
+		extraNodeAllocatableMappings map[string]v1.ResourceList
 	}{
 		{
-			name: "Priority: mix of no groups and pod groups",
+			name: "Priority: pods from a group with disruption mode single rank as individual pods",
 			nodes: []*v1.Node{
 				st.MakeNode().Name("node1").Obj(),
 			},
 			initPods: []*v1.Pod{
-				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).Labels(map[string]string{"size": "1"}).Obj(),
-				st.MakePod().Name("p2").UID("v2").Node("node1").Priority(lowPriority).Labels(map[string]string{"size": "1"}).PodGroupName("pg1").Obj(),
+				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).Labels(map[string]string{"size": "1"}).StartTime(metav1.Unix(0, 0)).Obj(),
+				st.MakePod().Name("p2").UID("v2").Node("node1").Priority(lowPriority).Labels(map[string]string{"size": "1"}).PodGroupName("pg1").StartTime(metav1.Unix(1, 0)).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -155,8 +209,10 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 2,
 				},
 			},
-			expectedVictims: []string{"p1"}, // p1 is less important than p2 because it's not part of a pod group
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			// p2 is evicted alone, so it ranks like the standalone p1 and the earlier start time of p1 wins.
+			expectedVictims:     []string{"p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Priority: StartTime of pods from same group with disruption mode single ",
@@ -167,7 +223,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("pg1").StartTime(metav1.Unix(1, 0)).Obj(),
 				st.MakePod().Name("p2").UID("v2").Node("node1").Priority(lowPriority).PodGroupName("pg1").StartTime(metav1.Unix(0, 0)).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -180,8 +236,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 2,
 				},
 			},
-			expectedVictims: []string{"p1"}, // p1 is less important than p2 because of later StartTime
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1"}, // p1 is less important than p2 because of later StartTime
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Pod group with disruption mode group not reprieved",
@@ -193,8 +250,8 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("pg1").Obj(),
 				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
-				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg1").UID("pg1").MinCount(2).DisruptionModeAll().Priority(lowPriority).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
 				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
@@ -210,8 +267,317 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"p1", "p2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1", "p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 1},
+		},
+		{
+			name: "Basic pod group with disruption mode group not reprieved",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+				st.MakeNode().Name("node2").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("pg1").Obj(),
+				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg1").UID("pg1").BasicPolicy().DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{
+					nodeName: "node1",
+					capacity: 1,
+				},
+				{
+					nodeName: "node2",
+					capacity: 1,
+				},
+			},
+			expectedVictims:     []string{"p1", "p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 1},
+		},
+		{
+			name: "Disruptions: composite pod group with disruption mode all is a single compositepodgroup unit",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pb1").UID("pb1").Node("node1").Priority(lowPriority).PodGroupName("pg-b").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg-b").UID("pg-b").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 2},
+			},
+			// The whole hierarchy is evicted together and labeled by its topmost group.
+			expectedVictims:     []string{"pa1", "pb1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.CompositePodGroupKeyType: 1},
+		},
+		{
+			name: "Disruptions: pod group with disruption mode all under a composite pod group with disruption mode single is a podgroup unit",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pa2").UID("pa2").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 2},
+			},
+			// The composite pod group doesn't evict its children together, so the topmost all-group is pg-a.
+			expectedVictims:     []string{"pa1", "pa2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 1},
+		},
+		{
+			name: "Disruptions: pods of a pod group with disruption mode single in a composite pod group with disruption mode single are pod units",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 1},
+			},
+			expectedVictims:     []string{"pa1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
+		},
+		{
+			name: "Disruptions: composite pod group with disruption mode all spanning nodes is a single unit",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+				st.MakeNode().Name("node2").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pb1").UID("pb1").Node("node2").Priority(lowPriority).PodGroupName("pg-b").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg-b").UID("pg-b").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 1},
+				{nodeName: "node2", capacity: 1},
+			},
+			// Making room on one node evicts the whole hierarchy, including pods on other nodes.
+			expectedVictims:     []string{"pa1", "pb1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.CompositePodGroupKeyType: 1},
+		},
+		{
+			name: "Disruptions: nested composite pod group with disruption mode all under a root with disruption mode single is a compositepodgroup unit",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pb1").UID("pb1").Node("node1").Priority(lowPriority).PodGroupName("pg-b").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg-child").DisruptionModeSingle().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg-b").UID("pg-b").ParentCompositePodGroup("cpg-child").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg-root").UID("cpg-root").DisruptionModeSingle().Priority(lowPriority).Obj(),
+				st.MakeCompositePodGroup().Name("cpg-child").UID("cpg-child").ParentCompositePodGroup("cpg-root").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 2},
+			},
+			// The topmost group with disruption mode all is cpg-child, even though its descendants are single.
+			expectedVictims:     []string{"pa1", "pb1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.CompositePodGroupKeyType: 1},
+		},
+		{
+			name: "Disruptions: root composite pod group with disruption mode all overrides single descendants",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pb1").UID("pb1").Node("node1").Priority(lowPriority).PodGroupName("pg-b").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg-child").DisruptionModeSingle().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg-b").UID("pg-b").ParentCompositePodGroup("cpg-child").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg-root").UID("cpg-root").DisruptionModeAll().Priority(lowPriority).Obj(),
+				st.MakeCompositePodGroup().Name("cpg-child").UID("cpg-child").ParentCompositePodGroup("cpg-root").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 2},
+			},
+			expectedVictims:     []string{"pa1", "pb1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.CompositePodGroupKeyType: 1},
+		},
+		{
+			name: "Disruptions: sibling pod groups with disruption mode all under a composite pod group with disruption mode single are separate units",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pb1").UID("pb1").Node("node1").Priority(lowPriority).PodGroupName("pg-b").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg-b").UID("pg-b").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Labels(map[string]string{"size": "2"}).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 2},
+			},
+			expectedVictims:     []string{"pa1", "pb1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 2},
+		},
+		{
+			name: "Disruptions: standalone pod and composite pod group evicted together are counted per victim type",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("p1").Node("node1").Priority(lowPriority).Obj(),
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pb1").UID("pb1").Node("node1").Priority(lowPriority).PodGroupName("pg-b").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg-b").UID("pg-b").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Labels(map[string]string{"size": "3"}).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 3},
+			},
+			expectedVictims:     []string{"p1", "pa1", "pb1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1, fwk.CompositePodGroupKeyType: 1},
+		},
+		{
+			name: "Priority: standalone pod is preempted before a composite pod group with disruption mode all of the same priority",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("p1").Node("node1").Priority(lowPriority).Obj(),
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").Obj(),
+				st.MakePod().Name("pb1").UID("pb1").Node("node1").Priority(lowPriority).PodGroupName("pg-b").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg-b").UID("pg-b").ParentCompositePodGroup("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeAll().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 3},
+			},
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
+		},
+		{
+			name: "Priority: pods of single groups in a composite pod group rank as individual pods",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("p1").Node("node1").Priority(lowPriority).StartTime(metav1.Unix(0, 0)).Obj(),
+				st.MakePod().Name("pa1").UID("pa1").Node("node1").Priority(lowPriority).PodGroupName("pg-a").StartTime(metav1.Unix(1, 0)).Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").UID("pg-a").ParentCompositePodGroup("cpg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			initCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
+				st.MakeCompositePodGroup().Name("cpg1").UID("cpg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
+			),
+			nodeCapacities: []nodeCapacity{
+				{nodeName: "node1", capacity: 2},
+			},
+			// pa1 is evicted alone, so it ranks like the standalone p1 and the earlier start time of p1 wins.
+			expectedVictims:     []string{"pa1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Complex Mixed: Shared, different, and no groups",
@@ -229,7 +595,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p4").UID("v4").Node("node4").Priority(midPriority).Obj(),
 				st.MakePod().Name("p5").UID("v5").Node("node5").Priority(highPriority).PodGroupName("pg3").StartTime(metav1.Unix(0, 0)).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
 				st.MakePodGroup().Name("pg2").UID("pg2").DisruptionModeSingle().Priority(lowPriority).Obj(),
 				st.MakePodGroup().Name("pg3").UID("pg3").DisruptionModeSingle().Priority(highPriority).Obj(),
@@ -264,8 +630,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 2,
 				},
 			},
-			expectedVictims: []string{"p2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PDB: Mixed groups",
@@ -292,8 +659,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 2,
 				},
 			},
-			expectedVictims: []string{"victim-no-pdb"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"victim-no-pdb"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PodGroup preemptor with PreemptLowerPriority preemption policy performs preemption",
@@ -310,15 +678,16 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 			preemptor: makePodGroupPreemptorWithPreemptionPolicy(
 				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
 				[]*v1.Pod{st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).Obj()},
-				schedulingapi.PreemptLowerPriority,
+				v1.PreemptLowerPriority,
 			),
 			nodeCapacities: []nodeCapacity{
 				{nodeName: "node1", capacity: 1},
 				{nodeName: "node2", capacity: 1},
 				{nodeName: "node3", capacity: 1},
 			},
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PodGroup preemptor with PreemptLowerPriority preemption policy performs preemption, ignoring member pod preemption policy",
@@ -333,80 +702,20 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(lowPriority).PodGroupName("pg2").Obj(),
 			},
 			preemptor: makePodGroupPreemptorWithPreemptionPolicy(
-				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).PreemptionPolicy(schedulingapi.PreemptLowerPriority).Obj(),
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).PreemptionPolicy(schedulingv1beta1.PreemptLowerPriority).Obj(),
 				[]*v1.Pod{
 					st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).PreemptionPolicy(v1.PreemptNever).Obj(),
 				},
-				schedulingapi.PreemptLowerPriority,
+				v1.PreemptLowerPriority,
 			),
 			nodeCapacities: []nodeCapacity{
 				{nodeName: "node1", capacity: 1},
 				{nodeName: "node2", capacity: 1},
 				{nodeName: "node3", capacity: 1},
 			},
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
-		},
-		{
-			name: "PodGroup preemptor with PreemptNever policy does not perform preemption",
-			nodes: []*v1.Node{
-				st.MakeNode().Name("node1").Obj(),
-				st.MakeNode().Name("node2").Obj(),
-				st.MakeNode().Name("node3").Obj(),
-			},
-			initPods: []*v1.Pod{
-				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).Obj(),
-				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
-				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(lowPriority).PodGroupName("pg2").Obj(),
-			},
-			preemptor: makePodGroupPreemptorWithPreemptionPolicy(
-				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
-				[]*v1.Pod{
-					st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).Obj(),
-					st.MakePod().Name("p-2").UID("p-2").Priority(highPriority).Obj(),
-				},
-				schedulingapi.PreemptNever,
-			),
-			nodeCapacities: []nodeCapacity{
-				{
-					nodeName: "node1",
-					capacity: 100,
-				},
-				{
-					nodeName: "node2",
-					capacity: 100,
-				},
-				{
-					nodeName: "node3",
-					capacity: 100,
-				},
-			},
-			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.Unschedulable),
-		},
-		{
-			name: "Preemptor group is not eligible if any member has nominated node with terminating pods",
-			nodes: []*v1.Node{
-				st.MakeNode().Name("node1").Obj(),
-			},
-			initPods: []*v1.Pod{
-				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(lowPriority).Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
-			},
-			preemptor: makePodGroupPreemptor(
-				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
-				[]*v1.Pod{
-					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Obj(),
-					st.MakePod().Name("p2").UID("p2").Priority(highPriority).NominatedNodeName("node1").Obj(),
-				},
-			),
-			nodeCapacities: []nodeCapacity{
-				{
-					nodeName: "node1",
-					capacity: 100,
-				},
-			},
-			expectedVictims: []string{}, // no victims when preemptor is not eligible for preemption
-			expectedStatus:  fwk.NewStatus(fwk.Unschedulable, "not eligible due to a terminating pod on the nominated node."),
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Preemptor group is eligible if terminating pods are on non-nominated nodes",
@@ -418,7 +727,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("victim").UID("v1").Node("node2").Priority(lowPriority).Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
 				st.MakePod().Name("other-victim").UID("v2").Node("node1").Priority(lowPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{},
+			initPodGroups: []*schedulingv1beta1.PodGroup{},
 			preemptor: makePodGroupPreemptor(
 				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
 				[]*v1.Pod{
@@ -436,35 +745,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"other-victim", "victim"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
-		},
-		{
-			name: "Preemptor group is not eligible if nominated node has terminating pod belonging to a pod group of lower priority",
-			nodes: []*v1.Node{
-				st.MakeNode().Name("node1").Obj(),
-			},
-			initPods: []*v1.Pod{
-				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(highPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
-			},
-			initPodGroups: []*schedulingapi.PodGroup{
-				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Priority(lowPriority).DisruptionModeAll().Obj(),
-			},
-			preemptor: makePodGroupPreemptor(
-				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
-				[]*v1.Pod{
-					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Obj(),
-					st.MakePod().Name("p2").UID("p2").Priority(highPriority).NominatedNodeName("node1").Obj(),
-				},
-			),
-			nodeCapacities: []nodeCapacity{
-				{
-					nodeName: "node1",
-					capacity: 100,
-				},
-			},
-			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.Unschedulable, "not eligible due to a terminating pod on the nominated node."),
+			expectedVictims:     []string{"other-victim", "victim"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 2},
 		},
 		{
 			name: "Preemptor group is eligible if nominated node has terminating pod belonging to a pod group of higher priority",
@@ -473,10 +756,10 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakeNode().Name("node2").Obj(),
 			},
 			initPods: []*v1.Pod{
-				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
+				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(highPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
 				st.MakePod().Name("other-victim").UID("v2").Node("node1").Priority(lowPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Priority(highPriority).DisruptionModeAll().Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -496,35 +779,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"other-victim"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
-		},
-		{
-			name: "Preemptor group is not eligible if nominated node has terminating pod belonging to a pod group of lower priority with DisruptionModePod",
-			nodes: []*v1.Node{
-				st.MakeNode().Name("node1").Obj(),
-			},
-			initPods: []*v1.Pod{
-				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(highPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
-			},
-			initPodGroups: []*schedulingapi.PodGroup{
-				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Priority(lowPriority).DisruptionModeSingle().Obj(),
-			},
-			preemptor: makePodGroupPreemptor(
-				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
-				[]*v1.Pod{
-					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Obj(),
-					st.MakePod().Name("p2").UID("p2").Priority(highPriority).NominatedNodeName("node1").Obj(),
-				},
-			),
-			nodeCapacities: []nodeCapacity{
-				{
-					nodeName: "node1",
-					capacity: 100,
-				},
-			},
-			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.Unschedulable, "not eligible due to a terminating pod on the nominated node."),
+			expectedVictims:     []string{"other-victim"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Preemptor group is eligible if nominated node has terminating pod belonging to a pod group of higher priority with nil DisruptionMode",
@@ -533,11 +790,11 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakeNode().Name("node2").Obj(),
 			},
 			initPods: []*v1.Pod{
-				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
+				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(highPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
 				st.MakePod().Name("other-victim").UID("v2").Node("node1").Priority(lowPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
-				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Priority(highPriority).Obj(),
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Priority(highPriority).DisruptionModeSingle().Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
 				st.MakePodGroup().Name("preemptor-pg").Priority(midPriority).Obj(),
@@ -556,8 +813,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"other-victim"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"other-victim"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Preempt single lower priority pod",
@@ -577,8 +835,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Priority: Prefer lower priority victim",
@@ -600,8 +859,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 2,
 				},
 			},
-			expectedVictims: []string{"p1", "p2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1", "p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 2},
 		},
 		{
 			name: "Efficiency: Preempt minimum number of victims",
@@ -624,8 +884,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 3,
 				},
 			},
-			expectedVictims: []string{"p3", "p4"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p3", "p4"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 2},
 		},
 		{
 			name: "PDB: Prefer non-violating victim",
@@ -649,8 +910,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 			nodeCapacities: []nodeCapacity{
 				{nodeName: "node1", capacity: 2},
 			},
-			expectedVictims: []string{"victim-no-pdb"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"victim-no-pdb"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PDB: Prefer removing non-violating victim over lower priority violating victim",
@@ -674,8 +936,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 			nodeCapacities: []nodeCapacity{
 				{nodeName: "node1", capacity: 2},
 			},
-			expectedVictims: []string{"victim-no-pdb"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"victim-no-pdb"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PodGroup preemptor with PreemptLowerPriority preemption policy performs preemption with PodGroup victims",
@@ -689,7 +952,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
 				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(lowPriority).PodGroupName("pg2").Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
 				st.MakePodGroup().Name("pg2").UID("pg2").DisruptionModeSingle().Priority(lowPriority).Obj(),
 			},
@@ -703,10 +966,11 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				[]*v1.Pod{
 					st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).Obj(),
 				},
-				schedulingapi.PreemptLowerPriority,
+				v1.PreemptLowerPriority,
 			),
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PodGroup preemptor with PreemptLowerPriority preemption policy performs preemption with PodGroup victims, ignoring member pod preemption policy",
@@ -720,7 +984,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
 				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(lowPriority).PodGroupName("pg2").Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
 				st.MakePodGroup().Name("pg2").UID("pg2").DisruptionModeSingle().Priority(lowPriority).Obj(),
 			},
@@ -729,47 +993,16 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				[]*v1.Pod{
 					st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).PreemptionPolicy(v1.PreemptNever).Obj(),
 				},
-				schedulingapi.PreemptLowerPriority,
+				v1.PreemptLowerPriority,
 			),
 			nodeCapacities: []nodeCapacity{
 				{nodeName: "node1", capacity: 1},
 				{nodeName: "node2", capacity: 1},
 				{nodeName: "node3", capacity: 1},
 			},
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
-		},
-		{
-			name: "PodGroup preemptor with PreemptNever preemption policy does not perform preemption with PodGroup victims",
-			nodes: []*v1.Node{
-				st.MakeNode().Name("node1").Obj(),
-				st.MakeNode().Name("node2").Obj(),
-				st.MakeNode().Name("node3").Obj(),
-			},
-			initPods: []*v1.Pod{
-				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).Obj(),
-				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
-				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(lowPriority).PodGroupName("pg2").Obj(),
-			},
-			initPodGroups: []*schedulingapi.PodGroup{
-				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
-				st.MakePodGroup().Name("pg2").UID("pg2").DisruptionModeSingle().Priority(lowPriority).Obj(),
-			},
-			preemptor: makePodGroupPreemptorWithPreemptionPolicy(
-				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
-				[]*v1.Pod{
-					st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).Obj(),
-					st.MakePod().Name("p-2").UID("p-2").Priority(highPriority).Obj(),
-				},
-				schedulingapi.PreemptNever,
-			),
-			nodeCapacities: []nodeCapacity{
-				{nodeName: "node1", capacity: 1},
-				{nodeName: "node2", capacity: 1},
-				{nodeName: "node3", capacity: 1},
-			},
-			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.Unschedulable, "not eligible due to preemptionPolicy=Never."),
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PDB: Prefer lower priority pod for preemption, when preemption without pdb violation is not possible",
@@ -796,8 +1029,10 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 2,
 				},
 			},
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:          []string{"p1"},
+			expectedStatus:           fwk.NewStatus(fwk.Success),
+			expectedDisruptions:      map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
+			expectedNumPDBViolations: 1,
 		},
 		{
 			name: "PodGroup: Preempt group as a whole",
@@ -809,7 +1044,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("pg1").Obj(),
 				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeAll().Priority(lowPriority).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -827,8 +1062,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 2,
 				},
 			},
-			expectedVictims: []string{"p1", "p2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1", "p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 1},
 		},
 		{
 			name: "PodGroup: Prefer single pod over podGroup for preemption candidate",
@@ -840,7 +1076,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("g1-1").UID("g1").Node("node1").PodGroupName("pg1").Priority(lowPriority).Obj(),
 				st.MakePod().Name("g1-2").UID("g2").Node("node1").PodGroupName("pg1").Priority(lowPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeAll().Priority(lowPriority).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -854,8 +1090,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 3,
 				},
 			},
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "PodGroup: Preempt group as a whole on single node",
@@ -867,7 +1104,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("g1-2").UID("g2").Node("node1").PodGroupName("pg1").Priority(lowPriority).Obj(),
 				st.MakePod().Name("p1").UID("p1").Node("node1").Priority(midPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeAll().Priority(lowPriority).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -881,8 +1118,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 3,
 				},
 			},
-			expectedVictims: []string{"g1-1", "g1-2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"g1-1", "g1-2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 1},
 		},
 		{
 			name: "PDB: Unit violation if any member violates",
@@ -894,7 +1132,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("g1-2").UID("g2").Node("node1").PodGroupName("pg1").Priority(lowPriority).Obj(),
 				st.MakePod().Name("p1").UID("p1").Node("node1").Priority(lowPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeAll().Priority(lowPriority).Obj(),
 			},
 			pdbs: []*policy.PodDisruptionBudget{
@@ -914,8 +1152,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 3,
 				},
 			},
-			expectedVictims: []string{"p1"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 		{
 			name: "Failure: Cannot preempt the victim with higher priority",
@@ -936,7 +1175,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				},
 			},
 			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.UnschedulableAndUnresolvable),
+			expectedStatus:  fwk.NewStatus(fwk.Unschedulable),
 		},
 		{
 			name: "Failure: Cannot preempt the victim with equal priority",
@@ -957,7 +1196,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				},
 			},
 			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.UnschedulableAndUnresolvable),
+			expectedStatus:  fwk.NewStatus(fwk.Unschedulable),
 		},
 		{
 			name: "Failure: Cannot preempt if node is empty",
@@ -978,67 +1217,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				},
 			},
 			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.UnschedulableAndUnresolvable),
-		},
-		{
-			name: "Priority divergence: candidate victim PodGroup has lower priority than the Pods from that group",
-			nodes: []*v1.Node{
-				st.MakeNode().Name("node1").Obj(),
-				st.MakeNode().Name("node2").Obj(),
-			},
-			initPods: []*v1.Pod{
-				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(highPriority).PodGroupName("pg1").Obj(),
-				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(highPriority).PodGroupName("pg1").Obj(),
-			},
-			initPodGroups: []*schedulingapi.PodGroup{
-				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeAll().Priority(midPriority).Obj(),
-			},
-			preemptor: makePodGroupPreemptor(
-				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
-				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()},
-			),
-			nodeCapacities: []nodeCapacity{
-				{
-					nodeName: "node1",
-					capacity: 1,
-				},
-				{
-					nodeName: "node2",
-					capacity: 1,
-				},
-			},
-			expectedVictims: []string{"p1", "p2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
-		},
-		{
-			name: "Priority divergence: candidate victim PodGroup has higher priority than the Pods from that group",
-			nodes: []*v1.Node{
-				st.MakeNode().Name("node1").Obj(),
-				st.MakeNode().Name("node2").Obj(),
-			},
-			initPods: []*v1.Pod{
-				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("pg1").Obj(),
-				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
-			},
-			initPodGroups: []*schedulingapi.PodGroup{
-				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeAll().Priority(midPriority).Obj(),
-			},
-			preemptor: makePodGroupPreemptor(
-				st.MakePodGroup().Name("preemptor-pg").Priority(midPriority).Obj(),
-				[]*v1.Pod{st.MakePod().Name("p").UID("p").Priority(midPriority).Obj()},
-			),
-			nodeCapacities: []nodeCapacity{
-				{
-					nodeName: "node1",
-					capacity: 1,
-				},
-				{
-					nodeName: "node2",
-					capacity: 1,
-				},
-			},
-			expectedVictims: []string{},
-			expectedStatus:  fwk.NewStatus(fwk.UnschedulableAndUnresolvable),
+			expectedStatus:  fwk.NewStatus(fwk.Unschedulable),
 		},
 		{
 			name: "Gang scheduling: schedule as many pods as possible without preempting higher priority pods, but still more than minCount",
@@ -1054,7 +1233,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(highPriority).Obj(),
 				st.MakePod().Name("p4").UID("v4").Node("node4").Priority(highPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{},
+			initPodGroups: []*schedulingv1beta1.PodGroup{},
 			preemptor: makePodGroupPreemptor(
 				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).MinCount(1).Obj(),
 				[]*v1.Pod{
@@ -1082,8 +1261,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				},
 			},
 			// Preemptor has 3 pods and minCount of 1, but maxScheduledCount will be 2, because there are higher priority pods p3, p4.
-			expectedVictims: []string{"p1", "p2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1", "p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 2},
 		},
 		{
 			name: "Gang scheduling: do not reprieve victim pod group of lower priority",
@@ -1097,7 +1277,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("v2").UID("v2").Node("node2").Namespace(v1.NamespaceDefault).PodGroupName("victim-pg").Priority(midPriority).Obj(),
 				st.MakePod().Name("v3").UID("v3").Node("node3").Namespace(v1.NamespaceDefault).Priority(lowPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Namespace(v1.NamespaceDefault).Priority(midPriority).DisruptionModeAll().MinCount(1).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -1122,8 +1302,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"v1", "v2", "v3"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"v1", "v2", "v3"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1, fwk.PodGroupKeyType: 1},
 		},
 		{
 			name: "Gang scheduling: preempt a pod group victim but do not schedule full pod group",
@@ -1139,7 +1320,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("v3").UID("v3").Node("node3").Namespace(v1.NamespaceDefault).PodGroupName("victim-pg2").Priority(highPriority).Obj(),
 				st.MakePod().Name("v4").UID("v4").Node("node4").Namespace(v1.NamespaceDefault).PodGroupName("victim-pg2").Priority(highPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Namespace(v1.NamespaceDefault).Priority(midPriority).DisruptionModeAll().MinCount(2).Obj(),
 				st.MakePodGroup().Name("victim-pg2").UID("victim-pg2").Namespace(v1.NamespaceDefault).Priority(highPriority).DisruptionModeAll().MinCount(2).Obj(),
 			},
@@ -1169,8 +1350,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"v1", "v2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"v1", "v2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 1},
 		},
 		{
 			name: "Basic scheduling: schedule as many pods as possible without preempting higher priority pods",
@@ -1186,7 +1368,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(highPriority).Obj(),
 				st.MakePod().Name("p4").UID("v4").Node("node4").Priority(highPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{},
+			initPodGroups: []*schedulingv1beta1.PodGroup{},
 			preemptor: makePodGroupPreemptor(
 				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).BasicPolicy().Obj(),
 				[]*v1.Pod{
@@ -1213,8 +1395,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"p1", "p2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"p1", "p2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 2},
 		},
 		{
 			name: "Basic scheduling: do not reprieve victim pod group of lower priority",
@@ -1228,7 +1411,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("v2").UID("v2").Node("node2").Namespace(v1.NamespaceDefault).PodGroupName("victim-pg").Priority(midPriority).Obj(),
 				st.MakePod().Name("v3").UID("v3").Node("node3").Namespace(v1.NamespaceDefault).Priority(lowPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Namespace(v1.NamespaceDefault).Priority(midPriority).DisruptionModeAll().MinCount(1).Obj(),
 			},
 			preemptor: makePodGroupPreemptor(
@@ -1253,8 +1436,9 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"v1", "v2", "v3"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"v1", "v2", "v3"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1, fwk.PodGroupKeyType: 1},
 		},
 		{
 			name: "Basic scheduling: preempt a pod group victim but do not schedule full pod group",
@@ -1270,7 +1454,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				st.MakePod().Name("v3").UID("v3").Node("node3").Namespace(v1.NamespaceDefault).PodGroupName("victim-pg2").Priority(highPriority).Obj(),
 				st.MakePod().Name("v4").UID("v4").Node("node4").Namespace(v1.NamespaceDefault).PodGroupName("victim-pg2").Priority(highPriority).Obj(),
 			},
-			initPodGroups: []*schedulingapi.PodGroup{
+			initPodGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Namespace(v1.NamespaceDefault).Priority(midPriority).DisruptionModeAll().MinCount(2).Obj(),
 				st.MakePodGroup().Name("victim-pg2").UID("victim-pg2").Namespace(v1.NamespaceDefault).Priority(highPriority).DisruptionModeAll().MinCount(2).Obj(),
 			},
@@ -1300,14 +1484,164 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 					capacity: 1,
 				},
 			},
-			expectedVictims: []string{"v1", "v2"},
-			expectedStatus:  fwk.NewStatus(fwk.Success),
+			expectedVictims:     []string{"v1", "v2"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodGroupKeyType: 1},
+		},
+		{
+			name: "ReprieveFilter: OnVictimReprieved is not called when a victim allowed by ShouldAttemptReprieval fails Filter",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(10).Labels(map[string]string{"size": "1"}).Obj(),
+				st.MakePod().Name("v2").UID("v2").Node("node1").Priority(20).Labels(map[string]string{"size": "1"}).Obj(),
+				// v3 is evaluated after v4 during reprieve and passes both the reprieveFilter and the filter for all preemptor pods.
+				// Remaining victims v1 and v2 will not be reprieved because reprieveFilter only allows for a single reprieved victim,
+				// even though the preemptor would fit with those pods restored.
+				st.MakePod().Name("v3").UID("v3").Node("node1").Priority(30).Labels(map[string]string{"size": "1"}).Obj(),
+				// v4 has highest victim priority so it is evaluated first during reprieve.
+				// It fits with p1 (6+3 <= 10) but fails Filter when p2 is also placed (6+3+3 > 10),
+				// so it does not consume the reprieve allowance enforced by the reprieveFilter.
+				st.MakePod().Name("v4").UID("v4").Node("node1").Priority(40).Labels(map[string]string{"size": "6"}).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).MinCount(2).Obj(),
+				[]*v1.Pod{
+					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Labels(map[string]string{"size": "3"}).Obj(),
+					st.MakePod().Name("p2").UID("p2").Priority(highPriority).Labels(map[string]string{"size": "3"}).Obj(),
+				},
+			),
+			nodeCapacities: []nodeCapacity{
+				{
+					nodeName: "node1",
+					capacity: 10,
+				},
+			},
+			reprieveFilter:      &maxReprievesFilter{remainingReprieves: 1},
+			expectedVictims:     []string{"v4", "v2", "v1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 3},
+		},
+		{
+			name: "ReprieveFilter: error from OnVictimReprieved results in error status",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(10).Labels(map[string]string{"size": "6"}).Obj(),
+				st.MakePod().Name("v2").UID("v2").Node("node1").Priority(20).Labels(map[string]string{"size": "1"}).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).MinCount(1).Obj(),
+				[]*v1.Pod{
+					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Labels(map[string]string{"size": "6"}).Obj(),
+				},
+			),
+			nodeCapacities: []nodeCapacity{
+				{
+					nodeName: "node1",
+					capacity: 10,
+				},
+			},
+			reprieveFilter: &maxReprievesFilter{
+				remainingReprieves: 1,
+				onReprievedErr:     errors.New("reprieve error"),
+			},
+			expectedStatus: fwk.AsStatus(errors.New("reprieve error")),
+		},
+		{
+			name: "ReprieveFilter: error from ShouldAttemptReprieval results in error status",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(10).Labels(map[string]string{"size": "6"}).Obj(),
+				st.MakePod().Name("v2").UID("v2").Node("node1").Priority(20).Labels(map[string]string{"size": "1"}).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).MinCount(1).Obj(),
+				[]*v1.Pod{
+					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Labels(map[string]string{"size": "6"}).Obj(),
+				},
+			),
+			nodeCapacities: []nodeCapacity{
+				{
+					nodeName: "node1",
+					capacity: 10,
+				},
+			},
+			reprieveFilter: &maxReprievesFilter{
+				shouldAttemptReprievalErr: errors.New("should attempt reprieval error"),
+			},
+			expectedStatus: fwk.AsStatus(errors.New("should attempt reprieval error")),
+		},
+		{
+			name: "ReprieveFilter: nil filter from NewReprieveFilter results in error status",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(10).Labels(map[string]string{"size": "6"}).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).MinCount(1).Obj(),
+				[]*v1.Pod{
+					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Labels(map[string]string{"size": "6"}).Obj(),
+				},
+			),
+			nodeCapacities: []nodeCapacity{
+				{
+					nodeName: "node1",
+					capacity: 10,
+				},
+			},
+			returnNilReprieveFilter: true,
+			expectedStatus:          fwk.NewStatus(fwk.Error, "got nil reprieve filter"),
+		},
+		{
+			name: "Extra node allocatable resources: reprieved preemptors count the resources mapped by DRA",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(lowPriority).Obj(),
+			},
+			preemptor: makePodGroupPreemptor(
+				st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+				[]*v1.Pod{
+					st.MakePod().Name("p1").UID("p1").Priority(highPriority).Obj(),
+					st.MakePod().Name("p2").UID("p2").Priority(highPriority).Obj(),
+				},
+			),
+			extraNodeAllocatableMappings: map[string]v1.ResourceList{
+				"p1": {v1.ResourceCPU: resource.MustParse("1")},
+				"p2": {v1.ResourceCPU: resource.MustParse("1")},
+			},
+			nodeCapacities: []nodeCapacity{
+				{
+					nodeName: "node1",
+					capacity: 4,
+				},
+			},
+			// v1 fits next to p1 and p2 only if their extra sizes are not counted.
+			expectedVictims:     []string{"v1"},
+			expectedStatus:      fwk.NewStatus(fwk.Success),
+			expectedDisruptions: map[fwk.EntityKeyType]int{fwk.PodKeyType: 1},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+			gates := featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:             true,
+				features.DRANodeAllocatableResources: true,
+			}
+			if len(tt.initCompositePodGroups) > 0 {
+				gates[features.TopologyAwareWorkloadScheduling] = true
+				gates[features.CompositePodGroup] = true
+			}
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, gates)
 			logger, ctx := ktesting.NewTestContext(t)
 
 			mockFilterFactory := func(ctx context.Context, _ runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
@@ -1318,21 +1652,31 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 
 			registeredPlugins := append([]tf.RegisterPluginFunc{
 				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
-				tf.RegisterPluginAsExtensions("mockFilterPlugin", mockFilterFactory, "Filter")},
+				tf.RegisterPluginAsExtensions("mockFilterPlugin", mockFilterFactory, "Filter"),
+				tf.RegisterReservePlugin("reprieveReserveChecker", func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					return &reprieveReserveChecker{t: t}, nil
+				})},
 				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
 			)
 			var objs []runtime.Object
-			for _, p := range append(tt.initPods, tt.preemptor.pods...) {
+			for _, p := range append(tt.initPods, tt.preemptor.GetAllUnscheduledPods()...) {
 				objs = append(objs, p)
 			}
 			for _, n := range tt.nodes {
 				objs = append(objs, n)
 			}
+			for _, p := range tt.pdbs {
+				objs = append(objs, p)
+			}
 			informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewClientset(objs...), 0)
 			parallelism := parallelize.DefaultParallelism
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			snapshot := internalcache.NewTestSnapshotWithPodGroups(tt.initPods, tt.nodes, tt.initPodGroups)
+			snapshot := internalcache.NewTestSnapshotWithPodGroups(tt.initPods, tt.nodes, tt.initPodGroups, tt.initCompositePodGroups)
+			mockPreemptionManager := &mockPreemptionManager{
+				reprieveFilter:          tt.reprieveFilter,
+				returnNilReprieveFilter: tt.returnNilReprieveFilter,
+			}
 			f, err := tf.NewFramework(
 				ctx,
 				registeredPlugins, "",
@@ -1342,13 +1686,19 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				frameworkruntime.WithSnapshotSharedLister(snapshot),
 				frameworkruntime.WithMutableSnapshotLister(snapshot),
 				frameworkruntime.WithLogger(logger),
+				frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+					m := NewPreemptionManager(fh, feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate))
+					mockPreemptionManager.PreemptionManager = m
+					mockPreemptionManager.PreemptionExecutor = m.Executor()
+					return mockPreemptionManager
+				}),
 			)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			informerFactory.Start(ctx.Done())
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 
 			// mockSchedulingFunc is used to simulate the scheduling of the preemptor pod group.
 			// For each of the Pod it goes through each node and if there is enough capacity it assigns the pod to the node.
@@ -1356,11 +1706,20 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 			// If the number of assigned pods is less than the minCount, it returns Unschedulable
 			// Node capacities are taken from the nodeCapacities slice.
 			// Pod sizes are taken from the "size" label on a pod, defaulting to 1 if the label is not set.
-			var mockSchedulingFunc fwk.PodGroupSchedulingFunc = func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+			var capturedInnerState fwk.PodGroupCycleState
+			var mockSchedulingFunc fwk.PodGroupSchedulingFunc = func(ctx context.Context, state fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+				capturedInnerState = state
+				if state == nil {
+					t.Fatal("expected non-nil PodGroupCycleState in podGroupSchedulingFunc")
+				}
+				if _, err := state.Read(PodGroupPreemptionStateKey); err != nil {
+					t.Fatalf("expected PodGroupPreemptionStateKey in inner PodGroupCycleState during podGroupSchedulingFunc, got err: %v", err)
+				}
+
 				minCount := 1
-				if tt.preemptor.podGroup != nil {
-					if tt.preemptor.podGroup.Spec.SchedulingPolicy.Gang != nil {
-						minCount = int(tt.preemptor.podGroup.Spec.SchedulingPolicy.Gang.MinCount)
+				if pg := tt.preemptor.GetPodGroup(); pg != nil {
+					if pg.Spec.SchedulingPolicy.Gang != nil {
+						minCount = int(pg.Spec.SchedulingPolicy.Gang.MinCount)
 					}
 				}
 
@@ -1379,18 +1738,32 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 
 				nodeIdx := 0
 				numNodes := len(tt.nodes)
-				for _, p := range tt.preemptor.Members() {
+				for _, p := range tt.preemptor.GetAllUnscheduledPods() {
 					pSize := getCapacity(p)
+					var extraResources []v1.ExtraNodeAllocatableResource
+					if mapping := tt.extraNodeAllocatableMappings[p.Name]; len(mapping) > 0 {
+						extraResources = []v1.ExtraNodeAllocatableResource{{
+							ContainerName: "",
+							Requests:      mapping,
+							Limits:        mapping,
+						}}
+						pSize += int(mapping.Cpu().Value())
+					}
 					for step := range numNodes {
 						i := (nodeIdx + step) % numNodes
 						n := tt.nodes[i]
 						nodeCapacity := tt.nodeCapacities[i].capacity
 						nodeSize := assignedSizes[n.GetName()]
 						if nodeSize+pSize <= nodeCapacity {
+							podState := framework.NewCycleState()
+							podState.SetPodGroupCycleState(state)
+							if len(extraResources) > 0 {
+								framework.GetOrCreateExtraNodeAllocatableResourcesState(podState).Set(n.GetName(), "DynamicResources", extraResources)
+							}
 							assignments = append(assignments, &mockProposedAssignment{
 								pod:        p,
 								nodeName:   n.GetName(),
-								cycleState: framework.NewCycleState(),
+								cycleState: podState,
 							})
 							assignedSizes[n.GetName()] += pSize
 							nodeIdx = (i + 1) % numNodes
@@ -1404,25 +1777,24 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 				return nil, fwk.NewStatus(fwk.Unschedulable)
 			}
 
-			podGroups := make(map[string]*schedulingapi.PodGroup)
+			podGroups := make(map[string]*schedulingv1beta1.PodGroup)
 			for _, pg := range tt.initPodGroups {
 				podGroups[pg.Name] = pg
 			}
 
-			pgLister := &mockPodGroupLister{podGroups: podGroups}
 			pl := &PodGroupEvaluator{
-				Handle:           f,
-				podGroupSnapshot: pgLister,
+				Handle: f,
 			}
 
 			if err := pl.Handle.MutableSnapshotSharedLister().StartMutations(); err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
-			domain, err := newDomainForWorkloadPreemption(snapshot, pgLister, "test-domain")
-			if err != nil {
-				t.Fatalf("Failed to create domain: %v", err)
+			res, gotStatus := pl.Preempt(ctx, tt.preemptor, mockSchedulingFunc)
+			if capturedInnerState != nil {
+				if _, err := capturedInnerState.Read(PodGroupPreemptionStateKey); !errors.Is(err, fwk.ErrNotFound) {
+					t.Errorf("expected PodGroupPreemptionStateKey to be deleted from inner PodGroupCycleState after scheduling pass, got err: %v", err)
+				}
 			}
-			res, gotStatus := pl.selectVictimsOnDomain(ctx, tt.preemptor, domain, tt.pdbs, mockSchedulingFunc)
 			if !gotStatus.IsSuccess() {
 				t.Logf("SelectVictimsOnDomain failed: %v", gotStatus.Message())
 			}
@@ -1443,39 +1815,42 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain(t *testing.T) {
 			}
 
 			gotNames := sets.Set[string]{}
-			for _, p := range res.victims.Pods {
+			for _, p := range mockPreemptionManager.candidate.Victims().Pods {
 				gotNames.Insert(p.Name)
 			}
 			wantNames := sets.New(tt.expectedVictims...)
 			if diff := cmp.Diff(wantNames, gotNames); diff != "" {
 				t.Errorf("Victims mismatch (-want +got):\n%s", diff)
 			}
+			if diff := cmp.Diff(tt.expectedDisruptions, mockPreemptionManager.candidate.NumDisruptionsByVictimType(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Disruptions by victim type mismatch (-want +got):\n%s", diff)
+			}
+			if mockPreemptionManager.candidate.Victims().NumPDBViolations != int64(tt.expectedNumPDBViolations) {
+				t.Errorf("NumPDBViolations mismatch. Want %d, Got %d", tt.expectedNumPDBViolations, mockPreemptionManager.candidate.Victims().NumPDBViolations)
+			}
+			wantCandidateNodes := sets.New[string]()
+			for _, ni := range res.NominatingInfos {
+				wantCandidateNodes.Insert(ni.NominatedNodeName)
+			}
+			gotCandidateNodes := sets.New(mockPreemptionManager.candidate.Nodes()...)
+			if diff := cmp.Diff(wantCandidateNodes, gotCandidateNodes); diff != "" {
+				t.Errorf("Candidate nodes mismatch (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
 
-func TestPodGroupEvaluator_SelectVictimsOnDomain_NominatedNodes(t *testing.T) {
+func TestPodGroupEvaluator_Preempt_NominatedNodes(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 	logger, ctx := ktesting.NewTestContext(t)
 
 	p1 := st.MakePod().Name("p1").UID("p1").Obj()
 	p2 := st.MakePod().Name("p2").UID("p2").Obj()
-
-	preemptor := makePodGroupPreemptor(
-		st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
-		[]*v1.Pod{p1, p2},
-	)
+	preemptorPGInfo := tf.NewLeafPodGroupInfo(st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(), p1, p2)
 
 	node1 := st.MakeNode().Name("node1").Obj()
-	domainNodes := []fwk.NodeInfo{
-		framework.NewNodeInfo(),
-	}
-	domainNodes[0].SetNode(node1)
-
 	// Add a low priority pod as a potential victim to satisfy the check
 	p3 := st.MakePod().Name("p3").UID("p3").Node("node1").Priority(lowPriority).Obj()
-	podInfo, _ := framework.NewPodInfo(p3)
-	domainNodes[0].AddPodInfo(podInfo)
 	objs := []runtime.Object{p1, p2, p3, node1}
 	informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewClientset(objs...), 0)
 	registeredPlugins := []tf.RegisterPluginFunc{
@@ -1491,23 +1866,22 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain_NominatedNodes(t *testing.T) {
 		frameworkruntime.WithSnapshotSharedLister(snapshot),
 		frameworkruntime.WithMutableSnapshotLister(snapshot),
 		frameworkruntime.WithLogger(logger),
+		frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+			return NewPreemptionManager(fh, feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate))
+		}),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 
-	pgLister := &mockPodGroupLister{podGroups: make(map[string]*schedulingapi.PodGroup)}
-	domain, err := newDomainForWorkloadPreemption(snapshot, pgLister, "test-domain")
-	if err != nil {
-		t.Fatalf("Failed to create domain: %v", err)
-	}
-
-	mockSchedulingFunc := func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+	mockSchedulingFunc := func(ctx context.Context, state fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
 		cs1 := framework.NewCycleState()
+		cs1.SetPodGroupCycleState(state)
 		cs2 := framework.NewCycleState()
+		cs2.SetPodGroupCycleState(state)
 		f.RunPreFilterPlugins(ctx, cs1, p1)
 		f.RunPreFilterPlugins(ctx, cs2, p2)
 		return &fwk.PodGroupAssignments{
@@ -1523,7 +1897,7 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain_NominatedNodes(t *testing.T) {
 	if err := pl.Handle.MutableSnapshotSharedLister().StartMutations(); err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
-	result, gotStatus := pl.selectVictimsOnDomain(ctx, preemptor, domain, nil, mockSchedulingFunc)
+	result, gotStatus := pl.Preempt(ctx, preemptorPGInfo, mockSchedulingFunc)
 	if err := pl.Handle.MutableSnapshotSharedLister().EndMutations(); err != nil {
 		t.Errorf("Unexpected error: %v", err)
 	}
@@ -1535,14 +1909,227 @@ func TestPodGroupEvaluator_SelectVictimsOnDomain_NominatedNodes(t *testing.T) {
 		t.Fatalf("expected non-nil result")
 	}
 
-	if len(result.nominatedNodeNames) != 1 {
-		t.Errorf("Expected 1 nominated node name, got %d", len(result.nominatedNodeNames))
+	if len(result.NominatingInfos) != 1 {
+		t.Errorf("Expected 1 nominated node name, got %d", len(result.NominatingInfos))
 	}
 
 	namespacedName := types.NamespacedName{Namespace: p1.Namespace, Name: p1.Name}
-	if info, ok := result.nominatedNodeNames[namespacedName]; !ok || info.NominatedNodeName != "node1" {
+	if info, ok := result.NominatingInfos[namespacedName]; !ok || info.NominatedNodeName != "node1" {
 		t.Errorf("Expected p1 to be nominated for node1, got %v", info)
 	}
+}
+
+func TestPodGroupEvaluator_Preempt(t *testing.T) {
+	tests := []struct {
+		name               string
+		nodes              []*v1.Node
+		initPods           []*v1.Pod
+		initPodGroups      []*schedulingv1beta1.PodGroup
+		preemptorPodGroup  *schedulingv1beta1.PodGroup
+		preemptorPods      []*v1.Pod
+		expectedStatus     *fwk.Status
+		expectedNominating map[types.NamespacedName]*fwk.NominatingInfo
+	}{
+		{
+			name: "Preemptor group returns success with current nominating infos if member has nominated node with terminating pods",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(lowPriority).Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
+			},
+			preemptorPodGroup: st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+			preemptorPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("p1").Priority(highPriority).Obj(),
+				st.MakePod().Name("p2").UID("p2").Priority(highPriority).NominatedNodeName("node1").Obj(),
+			},
+			expectedStatus: fwk.NewStatus(fwk.Success, "ongoing preemption on nominated nodes"),
+			expectedNominating: map[types.NamespacedName]*fwk.NominatingInfo{
+				{Namespace: "", Name: "p1"}: {NominatingMode: fwk.ModeOverride, NominatedNodeName: ""},
+				{Namespace: "", Name: "p2"}: {NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"},
+			},
+		},
+		{
+			name: "Preemptor group returns success with current nominating infos if nominated node has terminating pod belonging to a pod group of lower priority",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Priority(lowPriority).DisruptionModeAll().Obj(),
+			},
+			preemptorPodGroup: st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+			preemptorPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("p1").Priority(highPriority).Obj(),
+				st.MakePod().Name("p2").UID("p2").Priority(highPriority).NominatedNodeName("node1").Obj(),
+			},
+			expectedStatus: fwk.NewStatus(fwk.Success, "ongoing preemption on nominated nodes"),
+			expectedNominating: map[types.NamespacedName]*fwk.NominatingInfo{
+				{Namespace: "", Name: "p1"}: {NominatingMode: fwk.ModeOverride, NominatedNodeName: ""},
+				{Namespace: "", Name: "p2"}: {NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"},
+			},
+		},
+		{
+			name: "Preemptor group returns success with current nominating infos if nominated node has terminating pod belonging to a pod group of lower priority with DisruptionModePod",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("victim").UID("v1").Node("node1").Priority(lowPriority).PodGroupName("victim-pg").Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Terminating().Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("victim-pg").UID("victim-pg").Priority(lowPriority).DisruptionModeSingle().Obj(),
+			},
+			preemptorPodGroup: st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+			preemptorPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("p1").Priority(highPriority).Obj(),
+				st.MakePod().Name("p2").UID("p2").Priority(highPriority).NominatedNodeName("node1").Obj(),
+			},
+			expectedStatus: fwk.NewStatus(fwk.Success, "ongoing preemption on nominated nodes"),
+			expectedNominating: map[types.NamespacedName]*fwk.NominatingInfo{
+				{Namespace: "", Name: "p1"}: {NominatingMode: fwk.ModeOverride, NominatedNodeName: ""},
+				{Namespace: "", Name: "p2"}: {NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"},
+			},
+		},
+		{
+			name: "PodGroup preemptor with PreemptNever policy does not perform preemption",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+				st.MakeNode().Name("node2").Obj(),
+				st.MakeNode().Name("node3").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).Obj(),
+				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
+				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(lowPriority).PodGroupName("pg2").Obj(),
+			},
+			preemptorPodGroup: st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).PreemptionPolicy(schedulingv1beta1.PreemptNever).Obj(),
+			preemptorPods: []*v1.Pod{
+				st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).Obj(),
+				st.MakePod().Name("p-2").UID("p-2").Priority(highPriority).Obj(),
+			},
+			expectedStatus: fwk.NewStatus(fwk.Unschedulable, "not eligible due to preemptionPolicy=Never."),
+		},
+		{
+			name: "PodGroup preemptor with PreemptNever preemption policy does not perform preemption with PodGroup victims",
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Obj(),
+				st.MakeNode().Name("node2").Obj(),
+				st.MakeNode().Name("node3").Obj(),
+			},
+			initPods: []*v1.Pod{
+				st.MakePod().Name("p1").UID("v1").Node("node1").Priority(lowPriority).Obj(),
+				st.MakePod().Name("p2").UID("v2").Node("node2").Priority(lowPriority).PodGroupName("pg1").Obj(),
+				st.MakePod().Name("p3").UID("v3").Node("node3").Priority(lowPriority).PodGroupName("pg2").Obj(),
+			},
+			initPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg1").UID("pg1").DisruptionModeSingle().Priority(lowPriority).Obj(),
+				st.MakePodGroup().Name("pg2").UID("pg2").DisruptionModeSingle().Priority(lowPriority).Obj(),
+			},
+			preemptorPodGroup: st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).PreemptionPolicy(schedulingv1beta1.PreemptNever).Obj(),
+			preemptorPods: []*v1.Pod{
+				st.MakePod().Name("p-1").UID("p-1").Priority(highPriority).Obj(),
+				st.MakePod().Name("p-2").UID("p-2").Priority(highPriority).Obj(),
+			},
+			expectedStatus: fwk.NewStatus(fwk.Unschedulable, "not eligible due to preemptionPolicy=Never."),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+			logger, ctx := ktesting.NewTestContext(t)
+
+			var objs []runtime.Object
+			for _, p := range append(tt.initPods, tt.preemptorPods...) {
+				objs = append(objs, p)
+			}
+			for _, n := range tt.nodes {
+				objs = append(objs, n)
+			}
+			informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewClientset(objs...), 0)
+			registeredPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			}
+			snapshot := internalcache.NewTestSnapshotWithPodGroups(tt.initPods, tt.nodes, tt.initPodGroups, nil)
+			f, err := tf.NewFramework(
+				ctx,
+				registeredPlugins, "",
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithMutableSnapshotLister(snapshot),
+				frameworkruntime.WithLogger(logger),
+				frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+					return NewPreemptionManager(fh, feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate))
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			podGroups := make(map[string]*schedulingv1beta1.PodGroup)
+			for _, pg := range tt.initPodGroups {
+				podGroups[pg.Name] = pg
+			}
+
+			pl := &PodGroupEvaluator{
+				Handle: f,
+			}
+
+			mockSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+				t.Fatal("podGroupSchedulingFunc should not be called when ongoing preemption is detected")
+				return nil, fwk.NewStatus(fwk.Error)
+			}
+
+			pgInfo := tf.NewLeafPodGroupInfo(tt.preemptorPodGroup, tt.preemptorPods...)
+
+			gotResult, gotStatus := pl.Preempt(ctx, pgInfo, mockSchedulingFunc)
+			if gotStatus.Code() != tt.expectedStatus.Code() || gotStatus.Message() != tt.expectedStatus.Message() {
+				t.Errorf("Status mismatch. Want status code %v with message %q, Got code %v with message %q",
+					tt.expectedStatus.Code(), tt.expectedStatus.Message(), gotStatus.Code(), gotStatus.Message())
+			}
+			if gotStatus.Code() != fwk.Success {
+				return
+			}
+
+			if gotResult == nil {
+				t.Fatalf("expected non-nil result")
+			}
+
+			if diff := cmp.Diff(tt.expectedNominating, gotResult.NominatingInfos); diff != "" {
+				t.Errorf("NominatingInfos mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+type reprieveReserveChecker struct {
+	t *testing.T
+}
+
+func (r *reprieveReserveChecker) Name() string {
+	return "reprieveReserveChecker"
+}
+
+func (r *reprieveReserveChecker) Reserve(_ context.Context, state fwk.CycleState, _ *v1.Pod, _ string) *fwk.Status {
+	ps, err := GetPodGroupPreemptionState(state)
+	if err != nil {
+		r.t.Errorf("unexpected error reading PodGroupPreemptionState during reprieve Reserve: %v", err)
+	}
+	if ps != nil {
+		r.t.Errorf("expected PodGroupPreemptionStateKey to be deleted before reprieveVictim Reserve, got %+v", ps)
+	}
+	return nil
+}
+
+func (r *reprieveReserveChecker) Unreserve(_ context.Context, _ fwk.CycleState, _ *v1.Pod, _ string) {
 }
 
 type mockProposedAssignment struct {
@@ -1566,4 +2153,128 @@ func (pa *mockProposedAssignment) GetPodInfo() fwk.PodInfo {
 
 func (pa *mockProposedAssignment) GetCycleState() fwk.CycleState {
 	return pa.cycleState
+}
+
+func TestPodGroupPreemptionEvaluationDurationMetric(t *testing.T) {
+	nodeName := "node1"
+	preemptorPod := st.MakePod().Name("p1").UID("p1").Obj()
+
+	tests := []struct {
+		name             string
+		isCPG            bool
+		wantPreemptor    string
+		evaluationStatus *fwk.Status
+	}{
+		{
+			name:             "podgroup scheduling success",
+			isCPG:            false,
+			wantPreemptor:    metrics.PodGroup,
+			evaluationStatus: fwk.NewStatus(fwk.Success),
+		},
+		{
+			name:             "compositepodgroup scheduling success",
+			isCPG:            true,
+			wantPreemptor:    metrics.CompositePodGroup,
+			evaluationStatus: fwk.NewStatus(fwk.Success),
+		},
+		{
+			name:             "podgroup scheduling error",
+			isCPG:            false,
+			wantPreemptor:    metrics.PodGroup,
+			evaluationStatus: fwk.NewStatus(fwk.Error, "failed to schedule"),
+		},
+		{
+			name:             "compositepodgroup scheduling error",
+			isCPG:            true,
+			wantPreemptor:    metrics.CompositePodGroup,
+			evaluationStatus: fwk.NewStatus(fwk.Error, "failed to schedule"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testRegistry := componentmetrics.NewKubeRegistry()
+			testRegistry.MustRegister(metrics.PreemptionEvaluationDuration)
+
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			var preemptorPGInfo fwk.PodGroupInfo
+			if tt.isCPG {
+				preemptorPGInfo = tf.NewCompositePodGroupInfo(
+					st.MakeCompositePodGroup().Name("preemptor-cpg").Priority(highPriority).Obj(),
+					tf.NewLeafPodGroupInfo(st.MakePodGroup().Name("child-pg").Obj(), preemptorPod),
+				)
+			} else {
+				preemptorPGInfo = tf.NewLeafPodGroupInfo(
+					st.MakePodGroup().Name("preemptor-pg").Priority(highPriority).Obj(),
+					preemptorPod,
+				)
+			}
+
+			node := st.MakeNode().Name(nodeName).Obj()
+			victimPod := st.MakePod().Name("p2").UID("p2").Node(nodeName).Priority(lowPriority).Obj()
+
+			objs := []runtime.Object{node, victimPod, preemptorPod}
+			informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewClientset(objs...), 0)
+			registeredPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			}
+			snapshot := internalcache.NewSnapshot([]*v1.Pod{victimPod}, []*v1.Node{node})
+			fh, err := tf.NewFramework(
+				ctx,
+				registeredPlugins, "",
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithMutableSnapshotLister(snapshot),
+				frameworkruntime.WithLogger(logger),
+				frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+					return NewPreemptionManager(fh, feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate))
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			pl := &PodGroupEvaluator{
+				Handle: fh,
+			}
+
+			mockSchedulingFunc := func(ctx context.Context, state fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+				cycleState := framework.NewCycleState()
+				cycleState.SetPodGroupCycleState(state)
+				fh.RunPreFilterPlugins(ctx, cycleState, preemptorPod)
+				if tt.evaluationStatus.IsSuccess() {
+					return &fwk.PodGroupAssignments{
+						ProposedAssignments: []fwk.ProposedAssignment{
+							&mockProposedAssignment{pod: preemptorPod, nodeName: nodeName, cycleState: cycleState},
+						},
+					}, tt.evaluationStatus
+				}
+				return nil, tt.evaluationStatus
+			}
+			expectedStatus := tt.evaluationStatus.Code().String()
+			stateBefore := captureEvaluationDurationMetric(testRegistry, tt.wantPreemptor, expectedStatus, metrics.OperationInitialPlacement)
+
+			if err := pl.Handle.MutableSnapshotSharedLister().StartMutations(); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			pl.Preempt(ctx, preemptorPGInfo, mockSchedulingFunc)
+			if err := pl.Handle.MutableSnapshotSharedLister().EndMutations(); err != nil {
+				t.Errorf("Unexpected error: %v", err)
+			}
+
+			stateAfter := captureEvaluationDurationMetric(testRegistry, tt.wantPreemptor, expectedStatus, metrics.OperationInitialPlacement)
+
+			diff := stateAfter.count - stateBefore.count
+			if diff != 1 {
+				t.Errorf("Expected %s count delta for %s to be 1, got %d", expectedStatus, tt.wantPreemptor, diff)
+			}
+		})
+	}
 }

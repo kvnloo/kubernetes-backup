@@ -40,7 +40,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/test/utils/ktesting"
+	"k8s.io/ktesting"
+	"k8s.io/ktesting/initoption"
 
 	"k8s.io/kubernetes/pkg/kubelet/cm/containermap"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/state"
@@ -150,6 +151,17 @@ func (s *mockState) SetCPUBaselines(a state.ContainerCPUBaselines) {
 	s.baselines = a.Clone()
 }
 
+func (s *mockState) CommitPendingResize(pending state.PendingResize) {
+	taken, released := state.PendingResizeDelta(s.assignments, s.podAssignments, pending)
+	for containerName, target := range pending.ContainerCPUSets {
+		s.SetCPUSet(pending.PodUID, containerName, target)
+	}
+	if pending.PodCPUSet != nil {
+		s.SetPodCPUSet(pending.PodUID, *pending.PodCPUSet)
+	}
+	s.defaultCPUSet = s.defaultCPUSet.Difference(taken).Union(released)
+}
+
 func (s *mockState) GetCPUAssignments() state.ContainerCPUAssignments {
 	return s.assignments.Clone()
 }
@@ -170,39 +182,46 @@ func (p *mockPolicy) Name() string {
 	return "mock"
 }
 
-func (p *mockPolicy) Start(_ klog.Logger, s state.State) error {
+func (p *mockPolicy) Start(_ klog.Logger, _ state.State) error {
 	return p.err
 }
 
-func (p *mockPolicy) Allocate(_ klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, _ lifecycle.Operation) error {
+func (p *mockPolicy) Allocate(_ klog.Logger, _ state.State, _ *v1.Pod, _ *v1.Container, _ lifecycle.Operation) error {
 	return p.err
 }
 
-func (p *mockPolicy) RemoveContainer(_ klog.Logger, s state.State, podUID string, containerName string) error {
+func (p *mockPolicy) RemoveContainer(_ klog.Logger, _ state.State, _ string, _ string) error {
 	return p.err
 }
 
-func (p *mockPolicy) GetTopologyHints(_ klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, _ lifecycle.Operation) map[string][]topologymanager.TopologyHint {
+func (p *mockPolicy) GetTopologyHints(_ klog.Logger, _ state.State, _ *v1.Pod, _ *v1.Container, _ lifecycle.Operation) map[string][]topologymanager.TopologyHint {
 	return nil
 }
 
-func (p *mockPolicy) GetPodTopologyHints(_ klog.Logger, s state.State, pod *v1.Pod, _ lifecycle.Operation) map[string][]topologymanager.TopologyHint {
+func (p *mockPolicy) GetPodTopologyHints(_ klog.Logger, _ state.State, _ *v1.Pod, _ lifecycle.Operation) map[string][]topologymanager.TopologyHint {
 	return nil
 }
 
-func (p *mockPolicy) AllocatePod(_ klog.Logger, s state.State, pod *v1.Pod, _ lifecycle.Operation) error {
+func (p *mockPolicy) AllocatePod(_ klog.Logger, _ state.State, _ *v1.Pod, _ lifecycle.Operation) error {
 	return p.err
 }
 
-func (p *mockPolicy) GetAllocatableCPUs(m state.State) cpuset.CPUSet {
+func (p *mockPolicy) ResizeCommitted(_ klog.Logger, _ state.State, _ state.PendingResize) {
+}
+
+func (p *mockPolicy) GetAllocatableCPUs(_ state.State) cpuset.CPUSet {
 	return cpuset.New()
+}
+
+func (p *mockPolicy) CanAllocateExclusively() bool {
+	return false
 }
 
 type mockRuntimeService struct {
 	err error
 }
 
-func (rt mockRuntimeService) UpdateContainerResources(_ context.Context, id string, resources *runtimeapi.ContainerResources) error {
+func (rt mockRuntimeService) UpdateContainerResources(_ context.Context, _ string, _ *runtimeapi.ContainerResources) error {
 	return rt.err
 }
 
@@ -211,7 +230,7 @@ type mockPodStatusProvider struct {
 	found     bool
 }
 
-func (psp mockPodStatusProvider) GetPodStatus(uid types.UID) (v1.PodStatus, bool) {
+func (psp mockPodStatusProvider) GetPodStatus(_ types.UID) (v1.PodStatus, bool) {
 	return psp.podStatus, psp.found
 }
 
@@ -1422,6 +1441,173 @@ func TestReconcileState(t *testing.T) {
 	}
 }
 
+func TestReconcileStateBaselineLog(t *testing.T) {
+	testCases := []struct {
+		description   string
+		fgEnabled     bool
+		stAssignments state.ContainerCPUAssignments
+		stBaselines   state.ContainerCPUBaselines
+		expectLog     bool
+	}{
+		{
+			description: "feature gate disabled, current container CPU assignments differ from CPU assignments recorded at admission time, no log expected",
+			fgEnabled:   false,
+			stAssignments: state.ContainerCPUAssignments{
+				"fakePodUID": map[string]cpuset.CPUSet{
+					"fakeContainerName": cpuset.New(1, 2),
+				},
+			},
+			stBaselines: state.ContainerCPUBaselines{
+				"fakePodUID": map[string]state.ContainerCPUBaseline{
+					"fakeContainerName": {Baseline: cpuset.New(3, 4)},
+				},
+			},
+			expectLog: false,
+		},
+		{
+			description: "feature gate enabled, current container CPU assignments matches CPU assignments recorded at admission time, no log expected",
+			fgEnabled:   true,
+			stAssignments: state.ContainerCPUAssignments{
+				"fakePodUID": map[string]cpuset.CPUSet{
+					"fakeContainerName": cpuset.New(1, 2),
+				},
+			},
+			stBaselines: state.ContainerCPUBaselines{
+				"fakePodUID": map[string]state.ContainerCPUBaseline{
+					"fakeContainerName": {Baseline: cpuset.New(1, 2)},
+				},
+			},
+			expectLog: false,
+		},
+		{
+			description: "feature gate enabled, current container CPU assignments differs from CPU assignments recorded at admission time, log expected",
+			fgEnabled:   true,
+			stAssignments: state.ContainerCPUAssignments{
+				"fakePodUID": map[string]cpuset.CPUSet{
+					"fakeContainerName": cpuset.New(1, 2),
+				},
+			},
+			stBaselines: state.ContainerCPUBaselines{
+				"fakePodUID": map[string]state.ContainerCPUBaseline{
+					"fakeContainerName": {Baseline: cpuset.New(3, 4)},
+				},
+			},
+			expectLog: true,
+		},
+		{
+			description: "feature gate enabled, no CPU assignments recorded at admission time, no log expected",
+			fgEnabled:   true,
+			stAssignments: state.ContainerCPUAssignments{
+				"fakePodUID": map[string]cpuset.CPUSet{
+					"fakeContainerName": cpuset.New(1, 2),
+				},
+			},
+			stBaselines: state.ContainerCPUBaselines{},
+			expectLog:   false,
+		},
+		{
+			description:   "feature gate enabled, no current container CPU assignments, CPU assignments recorded at admission time doesn't match default shared CPU set, log expected",
+			fgEnabled:     true,
+			stAssignments: state.ContainerCPUAssignments{}, // so we will get the default CPUSet for the container
+			stBaselines: state.ContainerCPUBaselines{
+				"fakePodUID": map[string]state.ContainerCPUBaseline{
+					"fakeContainerName": {Baseline: cpuset.New(3, 4)},
+				},
+			},
+			expectLog: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingExclusiveCPUs, tc.fgEnabled)
+			ktesting.SetDefaultVerbosity(4)
+			tCtx := ktesting.Init(t, initoption.BufferLogs(true))
+			logger := tCtx.Logger()
+
+			testPolicy, _ := NewStaticPolicy(
+				logger,
+				&topology.CPUTopology{
+					NumCPUs:    8,
+					NumSockets: 2,
+					NumCores:   4,
+					CPUDetails: map[int]topology.CPUInfo{
+						0: {CoreID: 0, SocketID: 0},
+						1: {CoreID: 1, SocketID: 0},
+						2: {CoreID: 2, SocketID: 0},
+						3: {CoreID: 3, SocketID: 0},
+						4: {CoreID: 0, SocketID: 1},
+						5: {CoreID: 1, SocketID: 1},
+						6: {CoreID: 2, SocketID: 1},
+						7: {CoreID: 3, SocketID: 1},
+					},
+				},
+				0,
+				cpuset.New(),
+				topologymanager.NewFakeManager(logger),
+				nil)
+
+			mgr := &manager{
+				policy: testPolicy,
+				state: &mockState{
+					assignments:   tc.stAssignments,
+					defaultCPUSet: cpuset.New(5, 6, 7),
+					baselines:     tc.stBaselines,
+				},
+				lastUpdateState: state.NewMemoryState(logger),
+				containerRuntime: mockRuntimeService{
+					err: nil,
+				},
+				containerMap: containermap.NewContainerMap(),
+				activePods: func() []*v1.Pod {
+					return []*v1.Pod{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Name: "fakePodName",
+								UID:  "fakePodUID",
+							},
+							Spec: v1.PodSpec{
+								Containers: []v1.Container{
+									{Name: "fakeContainerName"},
+								},
+							},
+						},
+					}
+				},
+				podStatusProvider: mockPodStatusProvider{
+					podStatus: v1.PodStatus{
+						ContainerStatuses: []v1.ContainerStatus{
+							{
+								Name:        "fakeContainerName",
+								ContainerID: "docker://fakeContainerID",
+								State: v1.ContainerState{
+									Running: &v1.ContainerStateRunning{},
+								},
+							},
+						},
+					},
+					found: true,
+				},
+			}
+			mgr.sourcesReady = &sourcesReadyStub{}
+			mgr.reconcileState(tCtx)
+
+			underlier, ok := logger.GetSink().(ktesting.Underlier)
+			if !ok {
+				t.Fatalf("expected ktesting LogSink, got %T", logger.GetSink())
+			}
+			logs := underlier.GetBuffer().String()
+			expectedLog := "Current container CPU assignments differ from CPU assignments recorded at admission time"
+			if tc.expectLog && !strings.Contains(logs, expectedLog) {
+				t.Errorf("expected log %q not found in logs:\n%s", expectedLog, logs)
+			}
+			if !tc.expectLog && strings.Contains(logs, expectedLog) {
+				t.Errorf("unexpected log %q found in logs:\n%s", expectedLog, logs)
+			}
+		})
+	}
+}
+
 // above test cases are without kubelet --reserved-cpus cmd option
 // the following tests are with --reserved-cpus configured
 func TestCPUManagerAddWithResvList(t *testing.T) {
@@ -1702,7 +1888,7 @@ func TestCPUManagerAddResize(t *testing.T) {
 				},
 				{
 					description:      "then resize operation - no error - skip resize",
-					operation:        lifecycle.ResizeOperation,
+					operation:        lifecycle.UpdateOperation,
 					expDefaultCPUSet: cpuset.New(3, 4),
 					expAllocateErr:   nil,
 					expContainerErr:  nil,
@@ -1716,7 +1902,7 @@ func TestCPUManagerAddResize(t *testing.T) {
 			testSteps: []testStep{
 				{
 					description:      "no error - skip allocation",
-					operation:        lifecycle.ResizeOperation,
+					operation:        lifecycle.UpdateOperation,
 					expDefaultCPUSet: cpuset.New(1, 2, 3, 4),
 					expAllocateErr:   nil,
 					expContainerErr:  nil,
@@ -1744,7 +1930,7 @@ func TestCPUManagerAddResize(t *testing.T) {
 			testSteps: []testStep{
 				{
 					description:      "first resize operation - no error - skip resize",
-					operation:        lifecycle.ResizeOperation,
+					operation:        lifecycle.UpdateOperation,
 					expDefaultCPUSet: cpuset.New(1, 2, 3, 4),
 					expAllocateErr:   nil,
 					expContainerErr:  nil,

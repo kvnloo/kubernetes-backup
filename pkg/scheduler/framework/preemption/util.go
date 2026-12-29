@@ -17,13 +17,15 @@ limitations under the License.
 package preemption
 
 import (
+	"cmp"
+
 	v1 "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
+	policylisters "k8s.io/client-go/listers/policy/v1"
 	fwk "k8s.io/kube-scheduler/framework"
-	"k8s.io/kubernetes/pkg/scheduler/util"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
 // PodTerminatingByPreemption returns true if the pod is in the termination state caused by scheduler preemption.
@@ -40,55 +42,80 @@ func PodTerminatingByPreemption(p *v1.Pod) bool {
 	return false
 }
 
+// NominatedNodeName returns the node that pod is nominated to. When fh
+// implements framework.NominatedNodeNameGetter (which returns the in-memory
+// nomination from PodNominator when DRAPreemption is enabled), it delegates to
+// fh. Otherwise, it returns pod.Status.NominatedNodeName.
+func NominatedNodeName(fh fwk.Handle, pod *v1.Pod) string {
+	if nominator, ok := fh.(framework.NominatedNodeNameGetter); ok {
+		return nominator.NominatedNodeName(pod)
+	}
+	return pod.Status.NominatedNodeName
+}
+
 // MoreImportantVictim decides which of two preemption units is considered more critical.
 // It applies the following rules in order:
 //
 //  1. Priority:
 //     Higher priority units are more important.
 //
-//  2. Workload Type (if enabled):
-//     If GenericWorkload is enabled, PodGroups are considered more important
-//     than individual Pods to preserve group integrity.
+//  2. Workload Type:
+//     CompositePodGroups are considered more important than PodGroups, and
+//     PodGroups are more important than individual Pods to preserve group integrity.
 //
 //  3. Runtime / Start Time (for individual Pods):
 //     For two individual Pods, the one that started earlier (longer runtime)
 //     is more important. This honors "first-come, first-served".
 //
-//  4. Group Size (for PodGroups):
-//     If both units are PodGroups, the one with more members (larger size) is considered
+//  4. Group Size (for PodGroups and CompositePodGroups):
+//     If both units are of the same type, the one with more members (larger size) is considered
 //     more important. This avoids the high cost of rescheduling massive jobs.
 //
-//  5. Start Time (Tie-breaker for PodGroups):
-//     If sizes are equal, the group that started earlier (has the oldest pod)
+//  5. Start Time (Tie-breaker for group types):
+//     If group types and sizes are equal, the group that started earlier (has the oldest pod)
 //     is more important.
-func MoreImportantVictim(vi1, vi2 Victim, genericWorkloadEnabled bool) bool {
-	if vi1.Priority() != vi2.Priority() {
-		return vi1.Priority() > vi2.Priority()
+func MoreImportantVictim(vi1, vi2 Victim) bool {
+	if c := compareVictimStructuralImportance(vi1, vi2); c != 0 {
+		return c > 0
 	}
 
-	if !genericWorkloadEnabled {
-		return vi1.EarliestStartTime().Before(vi2.EarliestStartTime())
+	t1, t2 := vi1.EarliestStartTime(), vi2.EarliestStartTime()
+	if t1 != nil && t2 != nil && !t1.Equal(t2) {
+		return t1.Before(t2)
 	}
 
-	if vi1.IsPodGroup() != vi2.IsPodGroup() {
-		return vi1.IsPodGroup()
-	}
-
-	if vi1.IsPodGroup() && len(vi1.Pods()) != len(vi2.Pods()) {
-		return len(vi1.Pods()) > len(vi2.Pods())
-	}
-
-	return vi1.EarliestStartTime().Before(vi2.EarliestStartTime())
+	return podIdentityLess(vi1, vi2)
 }
 
-// GetPodPriority returns the effective preemption priority of a pod. If the pod belongs to
-// a pod group, it returns the priority of the pod group.
-// If podGroupLister is nil or the pod does not belong to a pod group, it returns the pod's own priority.
-func GetPodPriority(p *v1.Pod, podGroupLister fwk.PodGroupLister) int32 {
-	if pg := getPodGroup(p, podGroupLister); pg != nil {
-		return util.PodGroupPriority(pg)
+// podIdentityLess provides a deterministic, stable ordering of victims based on
+// the representative pod's UID. The first pod in a victim's list is stable once
+// the victim is constructed, so a direct comparison is sufficient.
+func podIdentityLess(vi1, vi2 Victim) bool {
+	return vi1.Pods()[0].GetPod().UID < vi2.Pods()[0].GetPod().UID
+}
+
+func victimRank(vi Victim) int {
+	switch vi.Type() {
+	case fwk.CompositePodGroupKeyType:
+		return 3
+	case fwk.PodGroupKeyType:
+		return 2
+	default:
+		return 1
 	}
-	return corev1helpers.PodPriority(p)
+}
+
+// compareVictimStructuralImportance compares two victims on structural importance:
+// Priority, Workload Type Rank (CompositePodGroup > PodGroup > Pod), and Group Size.
+// Returns > 0 if vi1 is more important, < 0 if vi2 is more important, and 0 if equal.
+func compareVictimStructuralImportance(vi1, vi2 Victim) int {
+	if c := cmp.Compare(vi1.Priority(), vi2.Priority()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(victimRank(vi1), victimRank(vi2)); c != 0 {
+		return c
+	}
+	return cmp.Compare(len(vi1.Pods()), len(vi2.Pods()))
 }
 
 // FilterVictimsWithPDBViolation groups "victims" into "violatingVictims"
@@ -97,10 +124,7 @@ func GetPodPriority(p *v1.Pod, podGroupLister fwk.PodGroupLister) int32 {
 func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisruptionBudget) (violatingVictims []ViolatingVictim[T], nonViolatingVictims []T) {
 	pdbsAllowed := make([]int32, len(pdbs))
 	podIsViolating := func(pod *v1.Pod) bool {
-		if len(pod.Labels) == 0 {
-			return false
-		}
-
+		violating := false
 		for i, pdb := range pdbs {
 			if pdb.Namespace != pod.Namespace {
 				continue
@@ -110,8 +134,7 @@ func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisr
 				// This object has an invalid selector, it does not match the pod
 				continue
 			}
-			// A PDB with a nil or empty selector matches nothing.
-			if selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+			if !selector.Matches(labels.Set(pod.Labels)) {
 				continue
 			}
 
@@ -123,13 +146,14 @@ func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisr
 			// Only decrement the matched pdb when it's not in its <DisruptedPods>;
 			// otherwise we may over-decrement the budget number.
 			pdbsAllowed[i]--
-			// We have found a matching PDB.
+			// Check the pod against every PDB even after one of them is violated, because
+			// subsequent pods protected by the same PDBs are evaluated against the leftover budget.
 			if pdbsAllowed[i] < 0 {
-				return true
+				violating = true
 			}
 		}
 
-		return false
+		return violating
 	}
 
 	for i, pdb := range pdbs {
@@ -159,4 +183,9 @@ func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisr
 	}
 
 	return violatingVictims, nonViolatingVictims
+}
+
+// getPodDisruptionBudgets returns all pod disruption budgets from the provided lister.
+func getPodDisruptionBudgets(pdbLister policylisters.PodDisruptionBudgetLister) ([]*policy.PodDisruptionBudget, error) {
+	return pdbLister.List(labels.Everything())
 }

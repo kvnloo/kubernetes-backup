@@ -359,6 +359,9 @@ func ValidateEncryptionAlgorithm(algo kubeadm.EncryptionAlgorithmType, fldPath *
 		kubeadm.EncryptionAlgorithmRSA2048,
 		kubeadm.EncryptionAlgorithmRSA3072,
 		kubeadm.EncryptionAlgorithmRSA4096,
+		kubeadm.EncryptionAlgorithmMLDSA44,
+		kubeadm.EncryptionAlgorithmMLDSA65,
+		kubeadm.EncryptionAlgorithmMLDSA87,
 	)
 	if !knownAlgorithms.Has(algo) {
 		msg := fmt.Sprintf("Invalid encryption algorithm %q. Must be one of %v", algo, sets.List(knownAlgorithms))
@@ -486,6 +489,12 @@ func ValidateServiceSubnetSize(subnetStr string, fldPath *field.Path) field.Erro
 
 // ValidatePodSubnetNodeMask validates that the relation between podSubnet and node-masks is correct
 func ValidatePodSubnetNodeMask(subnetStr string, c *kubeadm.ClusterConfiguration, fldPath *field.Path) field.ErrorList {
+	// With a pod subnet configured, kubeadm enables allocation unless explicitly disabled.
+	value, _ := kubeadm.GetArgValue(c.ControllerManager.ExtraArgs, "allocate-node-cidrs", -1)
+	if allocateNodeCIDRs, err := strconv.ParseBool(value); err == nil && !allocateNodeCIDRs {
+		return nil
+	}
+
 	allErrs := field.ErrorList{}
 	// subnets were already validated
 	subnets, _ := netutils.ParseCIDRs(strings.Split(subnetStr, ","))
@@ -569,11 +578,7 @@ func ValidateNetworking(c *kubeadm.ClusterConfiguration, fldPath *field.Path) fi
 	}
 	if len(c.Networking.PodSubnet) != 0 {
 		allErrs = append(allErrs, ValidateIPNetFromString(c.Networking.PodSubnet, constants.MinimumAddressesInPodSubnet, fldPath.Child("podSubnet"))...)
-		val, _ := kubeadm.GetArgValue(c.ControllerManager.ExtraArgs, "allocate-node-cidrs", -1)
-		if val != "false" {
-			// Pod subnet was already validated, we need to validate now against the node-mask
-			allErrs = append(allErrs, ValidatePodSubnetNodeMask(c.Networking.PodSubnet, c, fldPath.Child("podSubnet"))...)
-		}
+		allErrs = append(allErrs, ValidatePodSubnetNodeMask(c.Networking.PodSubnet, c, fldPath.Child("podSubnet"))...)
 	}
 	return allErrs
 }
@@ -738,6 +743,11 @@ func ValidateExtraArgs(args []kubeadm.Arg, fldPath *field.Path) field.ErrorList 
 	for idx, arg := range args {
 		if len(arg.Name) == 0 {
 			allErrs = append(allErrs, field.Invalid(fldPath, fmt.Sprintf("index %d", idx), "argument has no name"))
+		}
+		if arg.MergeMethod != "" {
+			if arg.MergeMethod != kubeadm.ArgMergeMethodAppend && arg.MergeMethod != kubeadm.ArgMergeMethodPrepend {
+				allErrs = append(allErrs, field.Invalid(fldPath, fmt.Sprintf("index %d", idx), "argument has an invalid merge method"))
+			}
 		}
 	}
 

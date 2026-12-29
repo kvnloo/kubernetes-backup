@@ -42,9 +42,9 @@ import (
 	"k8s.io/client-go/dynamic"
 	_ "k8s.io/component-base/logs/testinit" // enable logging flags
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
-	"k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apiextensionsv1beta1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1beta1"
+	"k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	serveroptions "k8s.io/apiextensions-apiserver/pkg/cmd/server/options"
 	"k8s.io/apiextensions-apiserver/test/integration/fixtures"
 	"k8s.io/apiextensions-apiserver/test/integration/storage"
@@ -94,7 +94,7 @@ func TestWebhookNotCalledForUnusedVersions(t *testing.T) {
 	crd.Spec.Versions[3].Served = true
 	crd.Spec.Versions[3].Storage = true
 
-	RESTOptionsGetter := serveroptions.NewCRDRESTOptionsGetter(*options.RecommendedOptions.Etcd, nil, nil)
+	RESTOptionsGetter := serveroptions.NewCRDRESTOptionsGetter(*options.RecommendedOptions.Etcd, nil, nil, nil)
 	restOptions, err := RESTOptionsGetter.GetRESTOptions(schema.GroupResource{Group: crd.Spec.Group, Resource: crd.Spec.Names.Plural}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -311,7 +311,7 @@ func testWebhookConverter(t *testing.T, watchCache bool) {
 
 	crd := multiVersionFixture.DeepCopy()
 
-	RESTOptionsGetter := serveroptions.NewCRDRESTOptionsGetter(*options.RecommendedOptions.Etcd, nil, nil)
+	RESTOptionsGetter := serveroptions.NewCRDRESTOptionsGetter(*options.RecommendedOptions.Etcd, nil, nil, nil)
 	restOptions, err := RESTOptionsGetter.GetRESTOptions(schema.GroupResource{Group: crd.Spec.Group, Resource: crd.Spec.Names.Plural}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -336,12 +336,16 @@ func testWebhookConverter(t *testing.T, watchCache bool) {
 		t.Run(test.group, func(t *testing.T) {
 			upCh, handler := closeOnCall(test.handler)
 
-			// Inject the logic for this specific test case
-			proxyHandler.set(handler)
-			defer proxyHandler.set(nil)
+			// Inject the logic for this specific test case at a unique path so delayed
+			// requests for older configurations do not signal readiness.
+			proxyHandler.set("/convert/"+test.group, handler)
+			defer proxyHandler.set("", nil)
 
-			// Configure the CRD to use the shared webhook server
-			ctc.setConversionWebhook(t, webhookClientConfig, test.reviewVersions)
+			// Configure the CRD to use the shared webhook server.
+			clientConfig := webhookClientConfig.DeepCopy()
+			endpoint := strings.TrimSuffix(*clientConfig.URL, "/convert") + "/convert/" + test.group
+			clientConfig.URL = &endpoint
+			ctc.setConversionWebhook(t, clientConfig, test.reviewVersions)
 			defer ctc.removeConversionWebhook(t)
 
 			// wait until new webhook is called the first time
@@ -1555,7 +1559,7 @@ func TestWebhookConversion_WhitespaceCABundleEtcdBypass(t *testing.T) {
 
 	crd := multiVersionFixture.DeepCopy()
 
-	RESTOptionsGetter := serveroptions.NewCRDRESTOptionsGetter(*options.RecommendedOptions.Etcd, nil, nil)
+	RESTOptionsGetter := serveroptions.NewCRDRESTOptionsGetter(*options.RecommendedOptions.Etcd, nil, nil, nil)
 	restOptions, err := RESTOptionsGetter.GetRESTOptions(schema.GroupResource{Group: crd.Spec.Group, Resource: crd.Spec.Names.Plural}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1646,24 +1650,27 @@ func TestWebhookConversion_WhitespaceCABundleEtcdBypass(t *testing.T) {
 // server instance across multiple test cases that require different behaviors.
 type dynamicWebhookHandler struct {
 	mu       sync.RWMutex
+	path     string
 	delegate http.Handler
 }
 
 // ServeHTTP implements http.Handler. It delegates the request to the currently
-// configured handler. If no handler is set, it returns an internal server error.
+// configured handler. If no handler is set or the request targets a different
+// path, it returns an internal server error.
 func (h *dynamicWebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if h.delegate != nil {
+	if h.delegate != nil && r.URL.Path == h.path {
 		h.delegate.ServeHTTP(w, r)
 	} else {
 		http.Error(w, "unexpected call", http.StatusInternalServerError)
 	}
 }
 
-// set safely swaps the underlying delegate handler.
-func (h *dynamicWebhookHandler) set(delegate http.Handler) {
+// set safely swaps the underlying delegate handler and its active path.
+func (h *dynamicWebhookHandler) set(path string, delegate http.Handler) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.path = path
 	h.delegate = delegate
 }

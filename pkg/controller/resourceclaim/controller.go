@@ -28,7 +28,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
-	schedulingapi "k8s.io/api/scheduling/v1alpha3"
+	schedulingapi "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -38,16 +38,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
-	schedulingapply "k8s.io/client-go/applyconfigurations/scheduling/v1alpha3"
+	schedulingapply "k8s.io/client-go/applyconfigurations/scheduling/v1beta1"
 	v1informers "k8s.io/client-go/informers/core/v1"
 	resourceinformers "k8s.io/client-go/informers/resource/v1"
-	schedulinginformers "k8s.io/client-go/informers/scheduling/v1alpha3"
+	schedulinginformers "k8s.io/client-go/informers/scheduling/v1beta1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
 	v1listers "k8s.io/client-go/listers/core/v1"
 	resourcelisters "k8s.io/client-go/listers/resource/v1"
-	schedulinglisters "k8s.io/client-go/listers/scheduling/v1alpha3"
+	schedulinglisters "k8s.io/client-go/listers/scheduling/v1beta1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
@@ -87,6 +87,9 @@ const (
 
 	// podGroupMembersIndex is used to find Pods in a given PodGroup.
 	podGroupMembersIndex = "podGroupMembers"
+
+	// claimMutationCacheSize is the size of the LRU in the claim mutation cache.
+	claimMutationCacheSize = 1000
 
 	// Field manager used to update the pod status.
 	fieldManager = "ResourceClaimController"
@@ -234,7 +237,10 @@ func newControllerWithFeatures(
 		templatesSynced: templateInformer.Informer().HasSynced,
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "resource_claim"},
+			workqueue.TypedRateLimitingQueueConfig[string]{
+				Logger: &logger,
+				Name:   "resource_claim",
+			},
 		),
 		deletedObjects: newUIDCache(maxUIDCacheEntries),
 	}
@@ -347,15 +353,21 @@ func newControllerWithFeatures(
 	if err := claimInformerCache.AddIndexers(cache.Indexers{claimPodOwnerIndex: claimPodOwnerIndexFunc}); err != nil {
 		return nil, fmt.Errorf("could not initialize ResourceClaim controller: %w", err)
 	}
-	ec.claimCache = cache.NewIntegerResourceVersionMutationCache(logger, claimInformerCache, claimInformerCache,
+	ec.claimCache = cache.NewIntegerResourceVersionMutationCacheWithOptions(logger, claimInformerCache, cache.MutationCacheOptions{
+		Indexer: claimInformerCache,
 		// Very long time to live, unlikely to be needed because
 		// the informer cache should get updated soon.
-		time.Hour,
+		TTL: time.Hour,
 		// Allow storing objects not in the underlying cache - that's the point...
 		// It's safe because in case of a race (claim is in mutation cache, claim
 		// gets deleted, controller updates status based on mutation cache) the
 		// "bad" pod status will get detected and fixed when the informer catches up.
-		true,
+		IncludeAdds: true,
+		// Tracks more recently mutated objects than the default (100)
+		// so that lookups still succeed locally while the informer cache lags
+		// behind etcd, avoiding the fallback GET against the apiserver.
+		MaxCacheSize: claimMutationCacheSize,
+	},
 	)
 
 	return ec, nil
@@ -462,33 +474,9 @@ func (ec *Controller) enqueuePod(logger klog.Logger, obj any, deleted bool) {
 	if needsClaims {
 		logger.V(6).Info("Not touching claims", "pod", klog.KObj(pod), "reason", reason)
 	} else {
-		for _, podClaim := range pod.Spec.ResourceClaims {
-			claimName, _, err := resourceclaim.Name(pod, &podClaim)
-			switch {
-			case err != nil:
-				// Either the claim was not created (nothing to do here) or
-				// the API changed. The later will also get reported elsewhere,
-				// so here it's just a debug message.
-				logger.V(6).Info("Nothing to do for claim during pod change", "pod", klog.KObj(pod), "podClaim", podClaim.Name, "err", err, "reason", reason)
-			case claimName != nil:
-				key := claimKeyPrefix + pod.Namespace + "/" + *claimName
-				logger.V(6).Info("Process claim", "pod", klog.KObj(pod), "claim", klog.KRef(pod.Namespace, *claimName), "key", key, "reason", reason)
-				ec.queue.Add(key)
-			default:
-				// Nothing to do, claim wasn't generated.
-				logger.V(6).Info("Nothing to do for skipped claim during pod change", "pod", klog.KObj(pod), "podClaim", podClaim.Name, "reason", reason)
-			}
-		}
-
-		// Process extended resource claims for completed/deleted pods.
-		// Extended resource claims are created by the scheduler and stored in
-		// pod.Status.ExtendedResourceClaimStatus, not in pod.Spec.ResourceClaims.
-		// Without this, extended resource claims would never be cleaned up when
-		// pods complete, causing device resources to remain allocated indefinitely.
-		if hasExtendedResourceClaims {
-			claimName := pod.Status.ExtendedResourceClaimStatus.ResourceClaimName
+		for claimName := range resourceclaim.PodClaims(pod) {
 			key := claimKeyPrefix + pod.Namespace + "/" + claimName
-			logger.V(6).Info("Process extended resource claim", "pod", klog.KObj(pod), "claim", klog.KRef(pod.Namespace, claimName), "key", key, "reason", reason)
+			logger.V(6).Info("Process claim", "pod", klog.KObj(pod), "claim", klog.KRef(pod.Namespace, claimName), "key", key, "reason", reason)
 			ec.queue.Add(key)
 		}
 	}
@@ -523,6 +511,9 @@ func (ec *Controller) podNeedsWork(pod *v1.Pod) (bool, string) {
 	if pod.DeletionTimestamp != nil {
 		// Nothing else to do for the pod.
 		return false, "pod is deleted"
+	}
+	if podutil.IsPodTerminal(pod) {
+		return false, "pod has terminated"
 	}
 
 	var doNothingReasons []string
@@ -755,15 +746,6 @@ func (ec *Controller) enqueueResourceClaim(logger klog.Logger, oldObj, newObj an
 	if claim == nil {
 		claim = oldClaim
 	}
-
-	// Inform the mutation cache before triggering sync operations (via enqueue
-	// below) so that syncs observe a current view of the claim.
-	if deleted {
-		ec.claimCache.OnDelete(claim)
-	} else {
-		ec.claimCache.OnAddOrUpdate(claim)
-	}
-
 	if !deleted {
 		// When starting up, we have to check all claims to find those with
 		// stale pods in ReservedFor. During an update, a pod might get added
@@ -903,9 +885,15 @@ func (ec *Controller) syncPod(ctx context.Context, namespace, name string) error
 		return err
 	}
 
-	// Ignore pods which are already getting deleted.
+	// Ignore pods which are already getting deleted or have terminated. A
+	// terminal Pod must not reserve an allocated claim again after syncClaim
+	// removed its stale reservation.
 	if pod.DeletionTimestamp != nil {
 		logger.V(5).Info("Nothing to do for pod, it is marked for deletion")
+		return nil
+	}
+	if podutil.IsPodTerminal(pod) {
+		logger.V(5).Info("Nothing to do for pod, it has terminated")
 		return nil
 	}
 
@@ -1034,21 +1022,26 @@ func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *sc
 		claimName := *claimName
 		// The ResourceClaim should exist because it is recorded in the pod.status.resourceClaimStatuses,
 		// but perhaps it was deleted accidentally. In that case we re-create it.
-		claim, err := ec.claimLister.ResourceClaims(pod.Namespace).Get(claimName)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		if claim != nil {
-			var err error
+		checkClaimOwnedByPod := func(claim *resourceapi.ResourceClaim) bool {
 			if mustCheckOwner {
-				err = resourceclaim.IsForPod(pod, claim, ec.features.WorkloadResourceClaims)
+				if err := resourceclaim.IsForPod(pod, claim, ec.features.WorkloadResourceClaims); err != nil {
+					logger.Error(err, "Claim that was created for the pod is no longer owned by the pod, creating a new one",
+						"podClaim", podClaim.Name, "resourceClaim", claimName)
+					return false
+				}
 			}
-			if err == nil {
-				// Already created, nothing more to do.
-				logger.V(5).Info("Claim already created", "podClaim", podClaim.Name, "resourceClaim", claimName)
-				return nil
-			}
-			logger.Error(err, "Claim that was created for the pod is no longer owned by the pod, creating a new one", "podClaim", podClaim.Name, "resourceClaim", claimName)
+
+			return true
+		}
+
+		exists, err := ec.claimExists(ctx, pod.Namespace, claimName, checkClaimOwnedByPod)
+		if err != nil {
+			return fmt.Errorf("checking claim existence: %w", err)
+		}
+		if exists {
+			// Already created, nothing more to do.
+			logger.V(5).Info("Claim already created", "podClaim", podClaim.Name, "resourceClaim", claimName)
+			return nil
 		}
 	}
 
@@ -1099,7 +1092,7 @@ func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *sc
 			// Create the ResourceClaim with pod as owner, with a generated name that uses
 			// <pod>-<claim name> as base.
 			isTrue := true
-			annotations := template.Spec.ObjectMeta.Annotations
+			annotations := maps.Clone(template.Spec.ObjectMeta.Annotations)
 			if annotations == nil {
 				annotations = make(map[string]string)
 			}
@@ -1133,14 +1126,14 @@ func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *sc
 				},
 				Spec: template.Spec.Spec,
 			}
-			metricLabel := getAdminAccessMetricLabel(claim)
+			getMetricLabels := getClaimCreateMetricLabels(claim)
 			claimName := claim.Name
 			claim, err = ec.kubeClient.ResourceV1().ResourceClaims(pod.Namespace).Create(ctx, claim, metav1.CreateOptions{})
 			if err != nil {
-				resourceclaimmetrics.ResourceClaimCreate.WithLabelValues("failure", metricLabel).Inc()
+				resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(getMetricLabels("failure")...).Inc()
 				return fmt.Errorf("create ResourceClaim %s: %w", claimName, err)
 			}
-			resourceclaimmetrics.ResourceClaimCreate.WithLabelValues("success", metricLabel).Inc()
+			resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(getMetricLabels("success")...).Inc()
 			logger.V(4).Info("Created ResourceClaim", "claim", klog.KObj(claim), "pod", klog.KObj(pod))
 			ec.claimCache.Mutation(claim)
 		}
@@ -1255,7 +1248,7 @@ func (ec *Controller) syncPodGroup(ctx context.Context, namespace, name string) 
 			statuses = append(statuses, schedulingapply.PodGroupResourceClaimStatus().WithName(podGroupClaimName).WithResourceClaimName(resourceClaimName))
 		}
 		podGroupApply := schedulingapply.PodGroup(name, namespace).WithStatus(schedulingapply.PodGroupStatus().WithResourceClaimStatuses(statuses...))
-		if _, err := ec.kubeClient.SchedulingV1alpha3().PodGroups(namespace).ApplyStatus(ctx, podGroupApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true}); err != nil {
+		if _, err := ec.kubeClient.SchedulingV1beta1().PodGroups(namespace).ApplyStatus(ctx, podGroupApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true}); err != nil {
 			return fmt.Errorf("update PodGroup %s/%s ResourceClaimStatuses: %w", namespace, name, err)
 		}
 	}
@@ -1287,21 +1280,26 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 		claimName := *claimName
 		// The ResourceClaim should exist because it is recorded in the podgroup.status.resourceClaimStatuses,
 		// but perhaps it was deleted accidentally. In that case we re-create it.
-		claim, err := ec.claimLister.ResourceClaims(podGroup.Namespace).Get(claimName)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		if claim != nil {
-			var err error
+		checkClaimOwnedByPodGroup := func(claim *resourceapi.ResourceClaim) bool {
 			if mustCheckOwner {
-				err = resourceclaim.IsForPodGroup(podGroup, claim)
+				if err := resourceclaim.IsForPodGroup(podGroup, claim); err != nil {
+					logger.Error(err, "Claim that was created for the PodGroup is no longer owned by the PodGroup, creating a new one",
+						"podGroupClaim", podGroupClaim.Name, "resourceClaim", claimName)
+					return false
+				}
 			}
-			if err == nil {
-				// Already created, nothing more to do.
-				logger.V(5).Info("Claim already created", "podGroupClaim", podGroupClaim.Name, "resourceClaim", claimName)
-				return nil
-			}
-			logger.Error(err, "Claim that was created for the PodGroup is no longer owned by the PodGroup, creating a new one", "podGroupClaim", podGroupClaim.Name, "resourceClaim", claimName)
+
+			return true
+		}
+
+		exists, err := ec.claimExists(ctx, podGroup.Namespace, claimName, checkClaimOwnedByPodGroup)
+		if err != nil {
+			return fmt.Errorf("checking claim existence: %w", err)
+		}
+		if exists {
+			// Already created, nothing more to do.
+			logger.V(5).Info("Claim already created", "podGroupClaim", podGroupClaim.Name, "resourceClaim", claimName)
+			return nil
 		}
 	}
 
@@ -1336,7 +1334,7 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 		// Create the ResourceClaim with PodGroup as owner, with a generated name that uses
 		// <podgroup>-<claim name> as base.
 		isTrue := true
-		annotations := template.Spec.ObjectMeta.Annotations
+		annotations := maps.Clone(template.Spec.ObjectMeta.Annotations)
 		if annotations == nil {
 			annotations = make(map[string]string)
 		}
@@ -1370,14 +1368,14 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 			},
 			Spec: template.Spec.Spec,
 		}
-		metricLabel := getAdminAccessMetricLabel(claim)
+		getMetricLabels := getClaimCreateMetricLabels(claim)
 		claimName := claim.Name
 		claim, err = ec.kubeClient.ResourceV1().ResourceClaims(podGroup.Namespace).Create(ctx, claim, metav1.CreateOptions{})
 		if err != nil {
-			resourceclaimmetrics.ResourceClaimCreate.WithLabelValues("failure", metricLabel).Inc()
+			resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(getMetricLabels("failure")...).Inc()
 			return fmt.Errorf("create ResourceClaim %s: %w", claimName, err)
 		}
-		resourceclaimmetrics.ResourceClaimCreate.WithLabelValues("success", metricLabel).Inc()
+		resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(getMetricLabels("success")...).Inc()
 		logger.V(4).Info("Created ResourceClaim", "claim", klog.KObj(claim), "podgroup", klog.KObj(podGroup))
 		ec.claimCache.Mutation(claim)
 	}
@@ -1389,6 +1387,42 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 	(*newPodGroupClaims)[podGroupClaim.Name] = claim.Name
 
 	return nil
+}
+
+type checkClaimOwnerFunc func(claim *resourceapi.ResourceClaim) bool
+
+// claimExists reports whether the named ResourceClaim still exists and is owned by the expected object.
+// It looks in the mutation cache first and falls back to the apiserver if the claim is not found there.
+// A false result means the claim is gone (e.g. deleted by accident) and the caller should re-create it.
+func (ec *Controller) claimExists(ctx context.Context, namespace, claimName string, checkClaimOwner checkClaimOwnerFunc) (bool, error) {
+	key := cache.NewObjectName(namespace, claimName)
+
+	// This may incorrectly return a claim from the mutation cache that
+	// was already deleted again on the apiserver. The sync logic for the
+	// mutation cache (checking after TTL for created
+	// claims, reacting to informer events) will detect that eventually.
+	claim, exists, err := ec.claimCache.GetByKey(key.String())
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, err
+	}
+
+	if !exists {
+		// Missing from the mutation cache and informer (e.g. evicted): fall back to the apiserver.
+		claim, err = ec.kubeClient.ResourceV1().ResourceClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+
+			return false, err
+		}
+	}
+
+	if !checkClaimOwner(claim.(*resourceapi.ResourceClaim)) {
+		return false, nil
+	}
+
+	return true, nil
 }
 
 // findPodGroupResourceClaim looks for an existing ResourceClaim with the right
@@ -1525,7 +1559,7 @@ func (ec *Controller) syncClaim(ctx context.Context, namespace, name string) err
 					// scheduling its Pods would be bad. We have to be
 					// absolutely sure and thus have to check with
 					// the API server.
-					podGroup, err := ec.kubeClient.SchedulingV1alpha3().PodGroups(claim.Namespace).Get(ctx, reservedFor.Name, metav1.GetOptions{})
+					podGroup, err := ec.kubeClient.SchedulingV1beta1().PodGroups(claim.Namespace).Get(ctx, reservedFor.Name, metav1.GetOptions{})
 					if err != nil && !apierrors.IsNotFound(err) {
 						return err
 					}
@@ -1705,6 +1739,10 @@ func podResourceClaimTemplateIndexFunc(obj any) ([]string, error) {
 
 // podResourceClaimIndexFunc is an index function that returns ResourceClaim keys (=
 // namespace/name) for ResourceClaim or ResourceClaimTemplates in a given pod.
+// Extended resource claims in pod.Status.ExtendedResourceClaimStatus are
+// intentionally not indexed because the scheduler creates and reserves them
+// during PreBind, and claim cleanup is triggered directly by Pod or
+// ResourceClaim events.
 func podResourceClaimIndexFunc(obj any) ([]string, error) {
 	pod, ok := obj.(*v1.Pod)
 	if !ok {
@@ -1820,6 +1858,16 @@ func claimPodGroupOwnerIndexFunc(obj any) ([]string, error) {
 	return []string{claim.Namespace + "/" + string(controller.UID)}, nil
 }
 
+// getClaimCreateMetricLabels returns the labels for the
+// [resourceclaimmetrics.ResourceClaimCreate] metric.
+func getClaimCreateMetricLabels(claim *resourceapi.ResourceClaim) func(string) []string {
+	return func(status string) []string {
+		adminAccess := getAdminAccessMetricLabel(claim)
+		ownerGroup, ownerKind := getOwnerKindMetricLabels(claim)
+		return []string{status, adminAccess, ownerGroup, ownerKind}
+	}
+}
+
 func getAdminAccessMetricLabel(claim *resourceapi.ResourceClaim) string {
 	if claim == nil {
 		return "false"
@@ -1831,6 +1879,18 @@ func getAdminAccessMetricLabel(claim *resourceapi.ResourceClaim) string {
 		}
 	}
 	return "false"
+}
+
+func getOwnerKindMetricLabels(claim *resourceapi.ResourceClaim) (group string, kind string) {
+	controller := metav1.GetControllerOfNoCopy(claim)
+	if controller == nil {
+		return
+	}
+	group, _, found := strings.Cut(controller.APIVersion, "/")
+	if !found {
+		group = ""
+	}
+	return group, controller.Kind
 }
 
 func isPodGroupClaim(bindTo resourceapi.ResourceClaimConsumerReference) bool {

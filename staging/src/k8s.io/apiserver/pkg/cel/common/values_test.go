@@ -21,9 +21,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/cel-go/cel"
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1111,16 +1111,19 @@ func TestListAdd(t *testing.T) {
 		Value int64   `json:"value"`
 	}
 	type AddListsStruct struct {
-		Tags    []string       `json:"tags"`
-		I32s    []int32        `json:"i32s"`
-		Items   []MapListEntry `json:"items"`
-		Nested  []Nested       `json:"nested"`
-		Empty   []int64        `json:"empty"`
-		MapList []MapListEntry `json:"mapList"`
-		IfList  []IfEntry      `json:"ifList"`
-		Wide    []WideEntry    `json:"wide"`
-		Tri     []WideEntry    `json:"tri"`
-		PtrList []PtrEntry     `json:"ptrList"`
+		Tags       []string       `json:"tags"`
+		I32s       []int32        `json:"i32s"`
+		Items      []MapListEntry `json:"items"`
+		Nested     []Nested       `json:"nested"`
+		Empty      []int64        `json:"empty"`
+		MapList    []MapListEntry `json:"mapList"`
+		IfList     []IfEntry      `json:"ifList"`
+		Wide       []WideEntry    `json:"wide"`
+		Tri        []WideEntry    `json:"tri"`
+		PtrList    []PtrEntry     `json:"ptrList"`
+		SetList    []SetEntry     `json:"setList"`
+		PtrSet     []*int64       `json:"ptrSet"`
+		SetOfLists [][]string     `json:"setOfLists"`
 	}
 	strptr := func(s string) *string { return &s }
 	intptr := func(i int64) *int64 { return &i }
@@ -1203,21 +1206,42 @@ func TestListAdd(t *testing.T) {
 					}},
 					SchemaProps: spec.SchemaProps{Type: []string{"array"}, Items: &spec.SchemaOrArray{Schema: ptrEntrySchema}},
 				},
+				"setList": {
+					VendorExtensible: spec.VendorExtensible{Extensions: map[string]interface{}{
+						"x-kubernetes-list-type": "set",
+					}},
+					SchemaProps: intArraySchema.SchemaProps,
+				},
+				"ptrSet": {
+					VendorExtensible: spec.VendorExtensible{Extensions: map[string]interface{}{
+						"x-kubernetes-list-type": "set",
+					}},
+					SchemaProps: intArraySchema.SchemaProps,
+				},
+				"setOfLists": {
+					VendorExtensible: spec.VendorExtensible{Extensions: map[string]interface{}{
+						"x-kubernetes-list-type": "set",
+					}},
+					SchemaProps: spec.ArrayProperty(stringArraySchema).SchemaProps,
+				},
 			},
 		},
 	}
 
 	x := typedValue{value: AddListsStruct{
-		Tags:    []string{"a", "b", "c"},
-		I32s:    []int32{1, 2, 3},
-		Items:   []MapListEntry{{Key1: "k1v1", Key2: "k2v1", Value: 1}, {Key1: "k1v2", Key2: "k2v2", Value: 2}},
-		Nested:  []Nested{{Name: "n1", Info: Struct{S: "hello"}}},
-		Empty:   []int64{},
-		MapList: []MapListEntry{{Key1: "k1v1", Key2: "k2v1", Value: 1}, {Key1: "k1v2", Key2: "k2v2", Value: 2}},
-		IfList:  []IfEntry{{If: "a", Value: 1}, {If: "b", Value: 2}},
-		Wide:    []WideEntry{{Key1: "a b", Key2: "c", Key3: "d", Key4: "e", Value: 1}},
-		Tri:     []WideEntry{{Key1: "ta", Key2: "tb", Key3: "tc", Value: 1}, {Key1: "td", Key2: "te", Key3: "tf", Value: 2}},
-		PtrList: []PtrEntry{{Name: strptr("a"), Port: intptr(80), Value: 1}, {Name: strptr("b"), Port: intptr(81), Value: 2}},
+		Tags:       []string{"a", "b", "c"},
+		I32s:       []int32{1, 2, 3},
+		Items:      []MapListEntry{{Key1: "k1v1", Key2: "k2v1", Value: 1}, {Key1: "k1v2", Key2: "k2v2", Value: 2}},
+		Nested:     []Nested{{Name: "n1", Info: Struct{S: "hello"}}},
+		Empty:      []int64{},
+		MapList:    []MapListEntry{{Key1: "k1v1", Key2: "k2v1", Value: 1}, {Key1: "k1v2", Key2: "k2v2", Value: 2}},
+		IfList:     []IfEntry{{If: "a", Value: 1}, {If: "b", Value: 2}},
+		Wide:       []WideEntry{{Key1: "a b", Key2: "c", Key3: "d", Key4: "e", Value: 1}},
+		Tri:        []WideEntry{{Key1: "ta", Key2: "tb", Key3: "tc", Value: 1}, {Key1: "td", Key2: "te", Key3: "tf", Value: 2}},
+		PtrList:    []PtrEntry{{Name: strptr("a"), Port: intptr(80), Value: 1}, {Name: strptr("b"), Port: intptr(81), Value: 2}},
+		SetList:    []SetEntry{1, 2, 3},
+		PtrSet:     []*int64{intptr(80), intptr(81)},
+		SetOfLists: [][]string{{"a b", "c"}, {"x"}},
 	}, schema: addListsSchema}
 	y := typedValue{value: AddListsStruct{
 		Tags:    []string{"d", "e"},
@@ -1230,22 +1254,37 @@ func TestListAdd(t *testing.T) {
 		// y.wide[0] has the same key prop values as x.wide[0] except that the
 		// whitespace boundary between key1 and key2 is shifted. The two must be
 		// treated as distinct keys.
-		Wide:    []WideEntry{{Key1: "a", Key2: "b c", Key3: "d", Key4: "e", Value: 2}},
-		Tri:     []WideEntry{{Key1: "tg", Key2: "th", Key3: "ti", Value: 3}},
-		PtrList: []PtrEntry{{Name: strptr("b"), Port: intptr(81), Value: 20}, {Name: strptr("c"), Port: intptr(82), Value: 3}},
+		Wide:       []WideEntry{{Key1: "a", Key2: "b c", Key3: "d", Key4: "e", Value: 2}},
+		Tri:        []WideEntry{{Key1: "tg", Key2: "th", Key3: "ti", Value: 3}},
+		PtrList:    []PtrEntry{{Name: strptr("b"), Port: intptr(81), Value: 20}, {Name: strptr("c"), Port: intptr(82), Value: 3}},
+		SetList:    []SetEntry{3, 30},
+		PtrSet:     []*int64{intptr(81), intptr(82)},
+		SetOfLists: [][]string{{"a", "b c"}, {"x"}},
 	}, schema: addListsSchema}
 	// z.mapList contains the same entries as (x.mapList + y.mapList), in a different order.
 	// z.ifList and z.tri contain the same entries as x.ifList and x.tri, in a different order.
 	// z.wide contains the same entries as (x.wide + y.wide), in a different order.
 	z := typedValue{value: AddListsStruct{
-		MapList: []MapListEntry{{Key1: "k1v3", Key2: "k2v3", Value: 3}, {Key1: "k1v1", Key2: "k2v1", Value: 10}, {Key1: "k1v2", Key2: "k2v2", Value: 2}},
-		IfList:  []IfEntry{{If: "b", Value: 2}, {If: "a", Value: 1}},
-		Wide:    []WideEntry{{Key1: "a", Key2: "b c", Key3: "d", Key4: "e", Value: 2}, {Key1: "a b", Key2: "c", Key3: "d", Key4: "e", Value: 1}},
-		Tri:     []WideEntry{{Key1: "td", Key2: "te", Key3: "tf", Value: 2}, {Key1: "ta", Key2: "tb", Key3: "tc", Value: 1}},
-		PtrList: []PtrEntry{{Name: strptr("c"), Port: intptr(82), Value: 3}, {Name: strptr("a"), Port: intptr(80), Value: 1}, {Name: strptr("b"), Port: intptr(81), Value: 20}},
+		MapList:    []MapListEntry{{Key1: "k1v3", Key2: "k2v3", Value: 3}, {Key1: "k1v1", Key2: "k2v1", Value: 10}, {Key1: "k1v2", Key2: "k2v2", Value: 2}},
+		IfList:     []IfEntry{{If: "b", Value: 2}, {If: "a", Value: 1}},
+		Wide:       []WideEntry{{Key1: "a", Key2: "b c", Key3: "d", Key4: "e", Value: 2}, {Key1: "a b", Key2: "c", Key3: "d", Key4: "e", Value: 1}},
+		Tri:        []WideEntry{{Key1: "td", Key2: "te", Key3: "tf", Value: 2}, {Key1: "ta", Key2: "tb", Key3: "tc", Value: 1}},
+		PtrList:    []PtrEntry{{Name: strptr("c"), Port: intptr(82), Value: 3}, {Name: strptr("a"), Port: intptr(80), Value: 1}, {Name: strptr("b"), Port: intptr(81), Value: 20}},
+		SetList:    []SetEntry{30, 3, 2, 1},
+		PtrSet:     []*int64{intptr(82), intptr(80), intptr(81)},
+		SetOfLists: [][]string{{"x"}, {"a b", "c"}},
 	}, schema: addListsSchema}
 
-	activation := map[string]typedValue{"x": x, "y": y, "z": z}
+	// w.mapList contains entries with duplicate keys and w.setList contains duplicate
+	// elements. Such data is invalid, but may be encountered as the right operand of an
+	// equality check and must not be treated as equal to a valid map or set list of the
+	// same size.
+	w := typedValue{value: AddListsStruct{
+		MapList: []MapListEntry{{Key1: "k1v1", Key2: "k2v1", Value: 1}, {Key1: "k1v1", Key2: "k2v1", Value: 1}},
+		SetList: []SetEntry{1, 1, 1},
+	}, schema: addListsSchema}
+
+	activation := map[string]typedValue{"x": x, "y": y, "z": z, "w": w}
 
 	tests := []struct {
 		testCase
@@ -1285,13 +1324,11 @@ func TestListAdd(t *testing.T) {
 		{testCase: testCase{
 			name:       "struct list + literal list, field access",
 			expression: "(x.items + [{'key1': 'lk1', 'key2': 'lk2', 'value': 100}])[2].value == 100",
-		}, // skipUnstructured: unstructuredList.Add stores raw CEL literal element values that UnstructuredToVal cannot rewrap.
-			skipUnstructured: true},
+		}},
 		{testCase: testCase{
 			name:       "struct list + literal list, exists",
 			expression: "(x.items + [{'key1': 'lk1', 'key2': 'lk2', 'value': 100}]).exists(e, e.key1 == 'lk1')",
-		}, // skipUnstructured: unstructuredList.Add stores raw CEL literal element values that UnstructuredToVal cannot rewrap.
-			skipUnstructured: true},
+		}},
 		{testCase: testCase{
 			name:       "literal list + struct list",
 			expression: "([{'key1': 'lk1'}] + x.items)[0].key1 == 'lk1' && ([{'key1': 'lk1'}] + x.items)[1].key1 == 'k1v1'",
@@ -1303,8 +1340,7 @@ func TestListAdd(t *testing.T) {
 		{testCase: testCase{
 			name:       "nested field access on appended literal",
 			expression: "(x.nested + [{'name': 'n2', 'info': {'s': 'deep'}}])[1].info.s == 'deep'",
-		}, // skipUnstructured: unstructuredList.Add stores raw CEL literal element values that UnstructuredToVal cannot rewrap.
-			skipUnstructured: true},
+		}},
 		{testCase: testCase{
 			name:       "size of concatenated list",
 			expression: "size(x.items + [{'key1': 'lk1'}]) == 3",
@@ -1320,8 +1356,7 @@ func TestListAdd(t *testing.T) {
 		{testCase: testCase{
 			name:       "heterogeneous literal elements",
 			expression: "(x.tags + [1])[3] == 1",
-		}, // skipUnstructured: unstructuredList.Add stores raw CEL literal element values that UnstructuredToVal cannot rewrap.
-			skipUnstructured: true},
+		}},
 		{testCase: testCase{
 			name:       "add non-list",
 			expression: "(x.tags + dyn(1)) == ['a']",
@@ -1344,18 +1379,15 @@ func TestListAdd(t *testing.T) {
 		{testCase: testCase{
 			name:       "map list + literal list merges by key",
 			expression: "(x.mapList + [{'key1': 'k1v1', 'key2': 'k2v1', 'value': 99}])[0].value == 99 && size(x.mapList + [{'key1': 'k1v1', 'key2': 'k2v1', 'value': 99}]) == 2",
-		}, // skipUnstructured: unstructuredMapList.Add cannot compute merge keys for CEL literal elements.
-			skipSchemaless: true, skipUnstructured: true},
+		}, skipSchemaless: true},
 		{testCase: testCase{
 			name:       "map list + literal list appends non-intersecting keys",
 			expression: "(x.mapList + [{'key1': 'k1v9', 'key2': 'k2v9', 'value': 9}])[2].value == 9",
-		}, // skipUnstructured: unstructuredMapList.Add cannot compute merge keys for CEL literal elements.
-			skipSchemaless: true, skipUnstructured: true},
+		}, skipSchemaless: true},
 		{testCase: testCase{
 			name:       "chained map list merge",
 			expression: "(x.mapList + y.mapList + [{'key1': 'k1v3', 'key2': 'k2v3', 'value': 33}])[2].value == 33",
-		}, // skipUnstructured: unstructuredMapList.Add cannot compute merge keys for CEL literal elements.
-			skipSchemaless: true, skipUnstructured: true},
+		}, skipSchemaless: true},
 		{testCase: testCase{
 			name:       "map list equality ignores element order",
 			expression: "(x.mapList + y.mapList) == z.mapList",
@@ -1367,17 +1399,15 @@ func TestListAdd(t *testing.T) {
 		{testCase: testCase{
 			name:       "map list with escaped key prop merges intersecting keys",
 			expression: "(x.ifList + y.ifList)[0].value == 10 && size(x.ifList + y.ifList) == 3",
-		}, // skipUnstructured: unstructuredMapList allows raw JSON field names with escaped key props,
-			skipSchemaless: true, skipUnstructured: true},
+		}, skipSchemaless: true},
 		{testCase: testCase{
 			name:       "map list with escaped key prop appends non-intersecting keys",
 			expression: "(x.ifList + y.ifList)[2].__if__ == 'c'",
-		}, // skipUnstructured: unstructuredMapList allows raw JSON field names with escaped key props,
-			skipSchemaless: true, skipUnstructured: true},
+		}, skipSchemaless: true},
 		{testCase: testCase{
 			name:       "map list equality with escaped key prop ignores element order",
 			expression: "x.ifList == z.ifList",
-		}, // skipUnstructured: unstructuredMapList allows raw JSON field names with escaped key props,
+		}, // skipUnstructured: unstructuredMapList.Equal looks up escaped key prop names in raw JSON data, where field names are unescaped.
 			skipSchemaless: true, skipUnstructured: true},
 		{testCase: testCase{
 			name:       "serialized map keys distinguish value boundaries on merge",
@@ -1410,13 +1440,19 @@ func TestListAdd(t *testing.T) {
 		{testCase: testCase{
 			name:       "concatenated map lists with different appended keys are not equal",
 			expression: "(x.mapList + [{'key1': 'A', 'key2': 'B', 'value': 9}]) != (x.mapList + [{'key1': 'C', 'key2': 'D', 'value': 9}])",
-		}, // skipUnstructured: unstructuredMapList.Add does not compute merge keys for CEL literal elements.
-			skipSchemaless: true, skipUnstructured: true},
+		}, skipSchemaless: true},
 		{testCase: testCase{
 			name:       "concatenated map lists with same keys but different values are not equal",
 			expression: "(x.mapList + [{'key1': 'A', 'key2': 'B', 'value': 1}]) != (x.mapList + [{'key1': 'A', 'key2': 'B', 'value': 2}])",
-		}, // skipUnstructured: unstructuredMapList.Add does not compute merge keys for CEL literal elements.
-			skipSchemaless: true, skipUnstructured: true},
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "map list is not equal to a list with duplicate keys",
+			expression: "x.mapList != w.mapList && w.mapList != x.mapList",
+		}},
+		{testCase: testCase{
+			name:       "concatenated map list is not equal to a list with duplicate keys",
+			expression: "(x.mapList + w.mapList) != w.mapList",
+		}},
 		{testCase: testCase{
 			name:       "map list add non-list",
 			expression: "(x.mapList + dyn(1)) == x.mapList",
@@ -1425,6 +1461,101 @@ func TestListAdd(t *testing.T) {
 		{testCase: testCase{
 			name:       "concatenated map list add non-list",
 			expression: "(x.mapList + y.mapList + dyn(1)) == x.mapList",
+			wantErr:    "no such overload",
+		}},
+		// Lists with x-kubernetes-list-type=set.
+		{testCase: testCase{
+			name:       "set list union with literal list",
+			expression: "(x.setList + [3, 4]) == [1, 2, 3, 4]",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set list union with set list",
+			expression: "(x.setList + y.setList) == [1, 2, 3, 30]",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set list equality ignores element order",
+			expression: "(x.setList + [4]) == [4, 3, 2, 1]",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "chained set list union",
+			expression: "(x.setList + [4] + [4, 5]) == [1, 2, 3, 4, 5]",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "schemaless set list concatenates atomically",
+			expression: "(x.setList + [3, 4]) == [1, 2, 3, 3, 4]",
+		}, skipTyped: true, skipUnstructured: true},
+		{testCase: testCase{
+			name:       "set list union with set list ignores element order",
+			expression: "(x.setList + y.setList) == z.setList && z.setList == (x.setList + y.setList)",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set lists with different elements are not equal",
+			expression: "x.setList != y.setList",
+		}},
+		{testCase: testCase{
+			name:       "concatenated set list differs from its left operand",
+			expression: "(x.setList + y.setList) != x.setList && x.setList != (x.setList + y.setList)",
+		}},
+		{testCase: testCase{
+			name:       "concatenated set lists with same elements are equal",
+			expression: "(x.setList + [4]) == (x.setList + [4])",
+		}},
+		{testCase: testCase{
+			name:       "repeated concatenation of the same set list wrapper",
+			expression: "[x.setList].all(s, (s + y.setList) == (s + y.setList))",
+		}},
+		{testCase: testCase{
+			name:       "concatenated set lists with different appended elements are not equal",
+			expression: "(x.setList + [4]) != (x.setList + [5])",
+		}},
+		{testCase: testCase{
+			name:       "set list with pointer elements unions distinct elements",
+			expression: "size(x.ptrSet + y.ptrSet) == 3 && (x.ptrSet + y.ptrSet)[2] == 82",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set list equality with pointer elements ignores element order",
+			expression: "(x.ptrSet + y.ptrSet) == z.ptrSet && z.ptrSet == (x.ptrSet + y.ptrSet)",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set of lists: Equal between two set wrappers errors",
+			expression: "x.setOfLists == z.setOfLists",
+			wantErr:    "listSet operations are only supported on lists of scalar values",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set of lists: Equal between set wrapper and literal list errors",
+			expression: "x.setOfLists == [['a b', 'c'], ['x']]",
+			wantErr:    "listSet operations are only supported on lists of scalar values",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set of lists: Add of two set wrappers errors",
+			expression: "size(x.setOfLists + y.setOfLists) == 3",
+			wantErr:    "listSet operations are only supported on lists of scalar values",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set of lists: Add of set wrapper and literal list errors",
+			expression: "size(x.setOfLists + [['x']]) == 2",
+			wantErr:    "listSet operations are only supported on lists of scalar values",
+		}, skipSchemaless: true},
+		{testCase: testCase{
+			name:       "set list is not equal to a list with duplicate elements",
+			expression: "x.setList != w.setList && w.setList != x.setList",
+		}},
+		{testCase: testCase{
+			name:       "set list is not equal to a literal list with duplicate elements",
+			expression: "x.setList != [1, 1, 3]",
+		}},
+		{testCase: testCase{
+			name:       "concatenated set list is not equal to a list with duplicate elements",
+			expression: "(x.setList + [4]) != [1, 1, 3, 4]",
+		}},
+		{testCase: testCase{
+			name:       "set list add non-list",
+			expression: "(x.setList + dyn(1)) == x.setList",
+			wantErr:    "no such overload",
+		}},
+		{testCase: testCase{
+			name:       "concatenated set list add non-list",
+			expression: "(x.setList + y.setList + dyn(1)) == x.setList",
 			wantErr:    "no such overload",
 		}},
 	}
@@ -1455,6 +1586,363 @@ func TestListAdd(t *testing.T) {
 			if !tt.skipUnstructured {
 				t.Run("UnstructuredToVal", func(t *testing.T) {
 					testUnstructuredToVal(t, tt.testCase, env)
+				})
+			}
+		})
+	}
+}
+
+func TestSchemalessAndUnstructuredToVal(t *testing.T) {
+	type fields struct {
+		P *int           `json:"p"`
+		L []int          `json:"l"`
+		M map[string]int `json:"m"`
+		B []byte         `json:"b"`
+	}
+	type pointers struct {
+		Plain *int `json:"plain"`
+		Empty *int `json:"empty,omitempty"`
+		Zero  *int `json:"zero,omitzero"`
+	}
+	type scalars struct {
+		Plain int `json:"plain"`
+		Empty int `json:"empty,omitempty"`
+		Zero  int `json:"zero,omitzero"`
+	}
+	type nested struct {
+		N int `json:"n"`
+	}
+	type structs struct {
+		Empty nested `json:"empty,omitempty"`
+		Zero  nested `json:"zero,omitzero"`
+	}
+	type collections struct {
+		EmptyList []int          `json:"emptyList,omitempty"`
+		ZeroList  []int          `json:"zeroList,omitzero"`
+		EmptyMap  map[string]int `json:"emptyMap,omitempty"`
+		ZeroMap   map[string]int `json:"zeroMap,omitzero"`
+	}
+	objectSchema := func(properties map[string]spec.Schema) *spec.Schema {
+		return &spec.Schema{SchemaProps: spec.SchemaProps{Type: []string{"object"}, Properties: properties}}
+	}
+	fieldSchema := objectSchema(map[string]spec.Schema{
+		"p": *int64Schema, "l": *intArraySchema, "m": *intMapSchema, "b": bytesFormat,
+	})
+	omissionSchema := objectSchema(map[string]spec.Schema{
+		"plain": *int64Schema, "empty": *int64Schema, "zero": *int64Schema,
+	})
+	nestedSchema := objectSchema(map[string]spec.Schema{"n": *int64Schema})
+	structsSchema := objectSchema(map[string]spec.Schema{"empty": *nestedSchema, "zero": *nestedSchema})
+	collectionsSchema := objectSchema(map[string]spec.Schema{
+		"emptyList": *intArraySchema, "zeroList": *intArraySchema,
+		"emptyMap": *intMapSchema, "zeroMap": *intMapSchema,
+	})
+	nullableInt := *int64Schema
+	nullableInt.Nullable = true
+	yes, no := types.True, types.False
+	missing := func(key string) ref.Val { return types.NewErr("no such key: %s", key) }
+	invalidNull := types.NewErr("invalid data, got null for schema with nullable=false")
+	zero, one := 0, 1
+	type check struct {
+		expression   string
+		schemaless   ref.Val
+		unstructured ref.Val
+	}
+	type comparison struct {
+		name   string
+		value  any
+		schema *spec.Schema
+		checks []check
+	}
+	tests := []comparison{
+		{
+			name: "nil fields", value: fields{}, schema: fieldSchema,
+			checks: []check{
+				{"has(x.p)", yes, no},
+				{"'p' in x", yes, no},
+				{"x.p == null", yes, missing("p")},
+				{"x['p'] == null", yes, missing("p")},
+				{"has(x.l)", yes, no},
+				{"x.l == null", yes, missing("l")},
+				{"x['l'] == null", yes, missing("l")},
+				{"has(x.m)", yes, no},
+				{"x.m == null", yes, missing("m")},
+				{"x['m'] == null", yes, missing("m")},
+				{"has(x.b)", yes, no},
+				{"x.b == null", yes, missing("b")},
+				{"x['b'] == null", yes, missing("b")},
+				{"has(x.p.child)", no, missing("p")},
+				{"has(x.p) && x.p != null", no, no},
+				{"size(x) == 4", yes, yes},
+			},
+		},
+		{
+			name: "empty fields", value: fields{P: &zero, L: []int{}, M: map[string]int{}, B: []byte{}}, schema: fieldSchema,
+			checks: []check{
+				{"has(x.p) && x.p == 0 && x['p'] == 0", yes, yes},
+				{"has(x.l) && x.l == [] && x.l != null", yes, yes},
+				{"has(x.m) && x.m == {} && x.m != null", yes, yes},
+				{"has(x.b) && x.b != null && size(x.b) == 0", yes, yes},
+				{"type(x.b) == string", yes, no},
+				{"type(x.b) == bytes", no, yes},
+				{"has(x.p) && x.p != null", yes, yes},
+			},
+		},
+		{
+			name: "missing struct field", value: fields{}, schema: fieldSchema,
+			checks: []check{
+				{"has(x.missing)", no, no},
+				{"'missing' in x", no, no},
+				{"x.missing == null", missing("missing"), missing("missing")},
+				{"x['missing'] == null", missing("missing"), missing("missing")},
+				{"has(x.missing.child)", missing("missing"), missing("missing")},
+				{"has(x.missing) && x.missing != null", no, no},
+			},
+		},
+		{
+			name: "nil pointers with omission tags", value: pointers{}, schema: omissionSchema,
+			checks: []check{
+				{"has(x.plain)", yes, no},
+				{"has(x.empty)", no, no},
+				{"has(x.zero)", no, no},
+				{"x.empty == null", missing("empty"), missing("empty")},
+				{"x['zero'] == null", missing("zero"), missing("zero")},
+			},
+		},
+		{
+			name: "pointers to zero with omission tags", value: pointers{&zero, &zero, &zero}, schema: omissionSchema,
+			checks: []check{
+				{"has(x.plain) && x.plain == 0", yes, yes},
+				{"has(x.empty) && x.empty == 0", yes, yes},
+				{"has(x.zero) && x.zero == 0", yes, yes},
+			},
+		},
+		{
+			name: "zero scalars with omission tags", value: scalars{}, schema: omissionSchema,
+			checks: []check{
+				{"has(x.plain) && x.plain == 0", yes, yes},
+				{"has(x.empty)", no, no},
+				{"has(x.zero)", no, no},
+			},
+		},
+		{
+			name: "nonzero scalars with omission tags", value: scalars{1, 1, 1}, schema: omissionSchema,
+			checks: []check{{"has(x.plain) && has(x.empty) && has(x.zero) && x.empty == 1 && x.zero == 1", yes, yes}},
+		},
+		{
+			name: "zero structs with omission tags", value: structs{}, schema: structsSchema,
+			checks: []check{
+				{"has(x.empty) && x.empty.n == 0", yes, yes},
+				{"has(x.zero)", no, no},
+				{"x.zero == null", missing("zero"), missing("zero")},
+			},
+		},
+		{
+			name: "zero struct pointer", value: &nested{}, schema: nestedSchema,
+			checks: []check{
+				{"has(x.n) && x.n == 0 && x['n'] == 0", yes, yes},
+				{"type(x) == map", yes, yes},
+			},
+		},
+		{
+			name: "nonzero structs with omission tags", value: structs{nested{1}, nested{1}}, schema: structsSchema,
+			checks: []check{{"has(x.empty) && has(x.zero) && x.empty.n == 1 && x.zero.n == 1", yes, yes}},
+		},
+		{
+			name: "nil collections with omission tags", value: collections{}, schema: collectionsSchema,
+			checks: []check{{"!has(x.emptyList) && !has(x.zeroList) && !has(x.emptyMap) && !has(x.zeroMap)", yes, yes}},
+		},
+		{
+			name: "empty collections with omission tags", value: collections{[]int{}, []int{}, map[string]int{}, map[string]int{}}, schema: collectionsSchema,
+			checks: []check{
+				{"has(x.emptyList)", no, no},
+				{"has(x.emptyMap)", no, no},
+				{"has(x.zeroList) && x.zeroList == []", yes, yes},
+				{"has(x.zeroMap) && x.zeroMap == {}", yes, yes},
+			},
+		},
+		{
+			name: "missing map key", value: map[string]*int{}, schema: spec.MapProperty(&nullableInt),
+			checks: []check{
+				{"has(x.p)", no, no},
+				{"'p' in x", no, no},
+				{"x.p == null", missing("p"), missing("p")},
+				{"x['p'] == null", missing("p"), missing("p")},
+			},
+		},
+		{
+			name: "nonnull map entry", value: map[string]*int{"p": &one}, schema: spec.MapProperty(int64Schema),
+			checks: []check{{"has(x.p) && 'p' in x && x.p == 1 && x['p'] == 1", yes, yes}},
+		},
+		{
+			name: "schema visibility", value: struct {
+				Extra int `json:"extra"`
+			}{1}, schema: objectSchema(map[string]spec.Schema{}),
+			checks: []check{
+				{"has(x.extra)", yes, no},
+				{"'extra' in x", yes, no},
+				{"x.extra == 1", yes, missing("extra")},
+				{"x['extra'] == 1", yes, missing("extra")},
+			},
+		},
+		{
+			name: "escaped property names", value: struct {
+				If string `json:"if"`
+			}{"value"}, schema: objectSchema(map[string]spec.Schema{"if": *stringSchema}),
+			checks: []check{
+				{"has(x.__if__)", no, yes},
+				{"x['if'] == 'value'", yes, yes},
+				{"x.__if__ == 'value'", missing("__if__"), yes},
+				{"x['__if__'] == 'value'", missing("__if__"), yes},
+				{"'__if__' in x", no, yes},
+			},
+		},
+		{
+			name: "unescaped map keys", value: map[string]string{"if": "value"}, schema: stringMapSchema,
+			checks: []check{
+				{"has(x.__if__)", no, no},
+				{"x['if'] == 'value'", yes, yes},
+				{"x['__if__'] == 'value'", missing("__if__"), missing("__if__")},
+			},
+		},
+		{
+			name: "invalid struct keys", value: fields{}, schema: fieldSchema,
+			checks: []check{
+				{"x[1]", types.NewErr("unsupported map key type: types.Int"), types.NewErr("no such overload")},
+				{"1 in x", types.NewErr("unsupported map key type: types.Int"), types.NewErr("no such overload")},
+			},
+		},
+		{
+			name: "bytes format", value: []byte("bytes1"), schema: &bytesFormat,
+			checks: []check{
+				{"x == 'Ynl0ZXMx'", yes, no},
+				{"x == b'bytes1'", no, yes},
+			},
+		},
+		{
+			name: "timestamp format", value: metav1.NewTime(time.Date(2000, 1, 1, 12, 0, 0, 0, time.UTC)), schema: &timeFormat,
+			checks: []check{
+				{"x == '2000-01-01T12:00:00Z'", yes, no},
+				{"x == timestamp('2000-01-01T12:00:00Z')", no, yes},
+			},
+		},
+		{
+			name: "microtime format", value: metav1.MicroTime{Time: time.Date(2000, 1, 1, 12, 0, 0, 1000, time.UTC)}, schema: &timeFormat,
+			checks: []check{
+				{"x == '2000-01-01T12:00:00.000001Z'", yes, no},
+				{"x == timestamp('2000-01-01T12:00:00.000001Z')", no, yes},
+			},
+		},
+		{
+			name: "duration format", value: metav1.Duration{Duration: 5 * time.Second}, schema: &durationFormat,
+			checks: []check{
+				{"x == '5s'", yes, no},
+				{"x == duration('5s')", no, yes},
+			},
+		},
+	}
+
+	// Null object properties are absent even when their schema permits null;
+	// null map values and list items instead consult that schema's nullability.
+	for _, nullable := range []bool{false, true} {
+		valueSchema := *int64Schema
+		valueSchema.Nullable = nullable
+		name, wantNull := "nonnullable", ref.Val(invalidNull)
+		if nullable {
+			name, wantNull = "nullable", yes
+		}
+		tests = append(tests,
+			comparison{
+				name: name + " null property", value: struct {
+					P *int `json:"p"`
+				}{}, schema: objectSchema(map[string]spec.Schema{"p": valueSchema}),
+				checks: []check{
+					{"size(x) == 1", yes, yes},
+					{"has(x.p)", yes, no},
+					{"x.p == null", yes, missing("p")},
+					{"x['p'] == null", yes, missing("p")},
+					{"x.all(k, x[k] == null)", yes, missing("p")},
+				},
+			},
+			comparison{
+				name: name + " null map entry", value: map[string]*int{"p": nil}, schema: spec.MapProperty(&valueSchema),
+				checks: []check{
+					{"has(x.p)", yes, wantNull},
+					{"'p' in x", yes, wantNull},
+					{"x.p == null", yes, wantNull},
+					{"x['p'] == null", yes, wantNull},
+				},
+			},
+			comparison{
+				name: name + " null interface map entry", value: map[string]interface{}{"p": nil}, schema: spec.MapProperty(&valueSchema),
+				checks: []check{
+					{"has(x.p)", yes, wantNull},
+					{"'p' in x", yes, wantNull},
+					{"x.p == null", yes, wantNull},
+					{"x['p'] == null", yes, wantNull},
+				},
+			},
+			comparison{
+				name: name + " null list item", value: []*int{nil}, schema: spec.ArrayProperty(&valueSchema),
+				checks: []check{{"x[0] == null", yes, wantNull}},
+			},
+		)
+		for _, root := range []struct {
+			name   string
+			value  any
+			schema *spec.Schema
+		}{
+			{"nil interface", nil, int64Schema},
+			{"nil scalar pointer", (*int)(nil), int64Schema},
+			{"nil struct pointer", (*nested)(nil), nestedSchema},
+			{"nil slice", []int(nil), intArraySchema},
+			{"nil map", map[string]int(nil), intMapSchema},
+			{"nil bytes", []byte(nil), &bytesFormat},
+		} {
+			rootSchema := *root.schema
+			rootSchema.Nullable = nullable
+			tests = append(tests, comparison{
+				name: name + " root " + root.name, value: root.value, schema: &rootSchema,
+				checks: []check{{"x == null", yes, wantNull}},
+			})
+		}
+	}
+
+	env, err := cel.NewEnv(cel.Variable("x", cel.DynType))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The existing activation helper bypasses UnstructuredToVal for null.
+			// Pass it through here so direct root-null validation is exercised.
+			u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&wrap{Value: tt.value})
+			if err != nil {
+				t.Fatalf("converting fixture to unstructured: %v", err)
+			}
+			for _, c := range tt.checks {
+				t.Run(c.expression, func(t *testing.T) {
+					for _, converter := range []struct {
+						name string
+						val  ref.Val
+						want ref.Val
+					}{
+						{"SchemalessTypedToVal", common.SchemalessTypedToVal(tt.value), c.schemaless},
+						{"UnstructuredToVal", common.UnstructuredToVal(u["value"], &openapi.Schema{Schema: tt.schema}), c.unstructured},
+					} {
+						t.Run(converter.name, func(t *testing.T) {
+							out, err := evalExpression(t, env, c.expression, map[string]interface{}{"x": converter.val})
+							if wantErr, ok := converter.want.(*types.Err); ok {
+								if err == nil || err.Error() != wantErr.Error() {
+									t.Fatalf("got value %v, error %v; want error %q", out, err, wantErr.Error())
+								}
+								return
+							}
+							if err != nil || out != converter.want {
+								t.Fatalf("got value %v, error %v; want %v", out, err, converter.want)
+							}
+						})
+					}
 				})
 			}
 		})

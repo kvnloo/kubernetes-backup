@@ -180,6 +180,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*corev1.CgroupOptions)(nil), (*core.CgroupOptions)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_CgroupOptions_To_core_CgroupOptions(a.(*corev1.CgroupOptions), b.(*core.CgroupOptions), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.CgroupOptions)(nil), (*corev1.CgroupOptions)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_CgroupOptions_To_v1_CgroupOptions(a.(*core.CgroupOptions), b.(*corev1.CgroupOptions), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*corev1.CinderPersistentVolumeSource)(nil), (*core.CinderPersistentVolumeSource)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1_CinderPersistentVolumeSource_To_core_CinderPersistentVolumeSource(a.(*corev1.CinderPersistentVolumeSource), b.(*core.CinderPersistentVolumeSource), scope)
 	}); err != nil {
@@ -650,6 +660,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*corev1.EvictionResponder)(nil), (*core.EvictionResponder)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_EvictionResponder_To_core_EvictionResponder(a.(*corev1.EvictionResponder), b.(*core.EvictionResponder), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.EvictionResponder)(nil), (*corev1.EvictionResponder)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_EvictionResponder_To_v1_EvictionResponder(a.(*core.EvictionResponder), b.(*corev1.EvictionResponder), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*corev1.ExecAction)(nil), (*core.ExecAction)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1_ExecAction_To_core_ExecAction(a.(*corev1.ExecAction), b.(*core.ExecAction), scope)
 	}); err != nil {
@@ -657,6 +677,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}
 	if err := s.AddGeneratedConversionFunc((*core.ExecAction)(nil), (*corev1.ExecAction)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_core_ExecAction_To_v1_ExecAction(a.(*core.ExecAction), b.(*corev1.ExecAction), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*corev1.ExtraNodeAllocatableResource)(nil), (*core.ExtraNodeAllocatableResource)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_ExtraNodeAllocatableResource_To_core_ExtraNodeAllocatableResource(a.(*corev1.ExtraNodeAllocatableResource), b.(*core.ExtraNodeAllocatableResource), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.ExtraNodeAllocatableResource)(nil), (*corev1.ExtraNodeAllocatableResource)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_ExtraNodeAllocatableResource_To_v1_ExtraNodeAllocatableResource(a.(*core.ExtraNodeAllocatableResource), b.(*corev1.ExtraNodeAllocatableResource), scope)
 	}); err != nil {
 		return err
 	}
@@ -1080,16 +1110,6 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
-	if err := s.AddGeneratedConversionFunc((*corev1.NodeAllocatableResourceClaimStatus)(nil), (*core.NodeAllocatableResourceClaimStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
-		return Convert_v1_NodeAllocatableResourceClaimStatus_To_core_NodeAllocatableResourceClaimStatus(a.(*corev1.NodeAllocatableResourceClaimStatus), b.(*core.NodeAllocatableResourceClaimStatus), scope)
-	}); err != nil {
-		return err
-	}
-	if err := s.AddGeneratedConversionFunc((*core.NodeAllocatableResourceClaimStatus)(nil), (*corev1.NodeAllocatableResourceClaimStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
-		return Convert_core_NodeAllocatableResourceClaimStatus_To_v1_NodeAllocatableResourceClaimStatus(a.(*core.NodeAllocatableResourceClaimStatus), b.(*corev1.NodeAllocatableResourceClaimStatus), scope)
-	}); err != nil {
-		return err
-	}
 	if err := s.AddGeneratedConversionFunc((*corev1.NodeCondition)(nil), (*core.NodeCondition)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1_NodeCondition_To_core_NodeCondition(a.(*corev1.NodeCondition), b.(*core.NodeCondition), scope)
 	}); err != nil {
@@ -1147,6 +1167,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}
 	if err := s.AddGeneratedConversionFunc((*core.NodeList)(nil), (*corev1.NodeList)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_core_NodeList_To_v1_NodeList(a.(*core.NodeList), b.(*corev1.NodeList), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*corev1.NodePodPreemptionPolicy)(nil), (*core.NodePodPreemptionPolicy)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_NodePodPreemptionPolicy_To_core_NodePodPreemptionPolicy(a.(*corev1.NodePodPreemptionPolicy), b.(*core.NodePodPreemptionPolicy), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.NodePodPreemptionPolicy)(nil), (*corev1.NodePodPreemptionPolicy)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_NodePodPreemptionPolicy_To_v1_NodePodPreemptionPolicy(a.(*core.NodePodPreemptionPolicy), b.(*corev1.NodePodPreemptionPolicy), scope)
 	}); err != nil {
 		return err
 	}
@@ -1660,6 +1690,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*corev1.PodVolumeStatus)(nil), (*core.PodVolumeStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_PodVolumeStatus_To_core_PodVolumeStatus(a.(*corev1.PodVolumeStatus), b.(*core.PodVolumeStatus), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.PodVolumeStatus)(nil), (*corev1.PodVolumeStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_PodVolumeStatus_To_v1_PodVolumeStatus(a.(*core.PodVolumeStatus), b.(*corev1.PodVolumeStatus), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*corev1.PortStatus)(nil), (*core.PortStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1_PortStatus_To_core_PortStatus(a.(*corev1.PortStatus), b.(*core.PortStatus), scope)
 	}); err != nil {
@@ -2055,6 +2095,26 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*corev1.SecurityProfileOCI)(nil), (*core.SecurityProfileOCI)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_SecurityProfileOCI_To_core_SecurityProfileOCI(a.(*corev1.SecurityProfileOCI), b.(*core.SecurityProfileOCI), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.SecurityProfileOCI)(nil), (*corev1.SecurityProfileOCI)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_SecurityProfileOCI_To_v1_SecurityProfileOCI(a.(*core.SecurityProfileOCI), b.(*corev1.SecurityProfileOCI), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*corev1.SecurityProfileOCIBase)(nil), (*core.SecurityProfileOCIBase)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_SecurityProfileOCIBase_To_core_SecurityProfileOCIBase(a.(*corev1.SecurityProfileOCIBase), b.(*core.SecurityProfileOCIBase), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.SecurityProfileOCIBase)(nil), (*corev1.SecurityProfileOCIBase)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_SecurityProfileOCIBase_To_v1_SecurityProfileOCIBase(a.(*core.SecurityProfileOCIBase), b.(*corev1.SecurityProfileOCIBase), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*corev1.SerializedReference)(nil), (*core.SerializedReference)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1_SerializedReference_To_core_SerializedReference(a.(*corev1.SerializedReference), b.(*core.SerializedReference), scope)
 	}); err != nil {
@@ -2302,6 +2362,26 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}
 	if err := s.AddGeneratedConversionFunc((*core.VolumeDevice)(nil), (*corev1.VolumeDevice)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_core_VolumeDevice_To_v1_VolumeDevice(a.(*core.VolumeDevice), b.(*corev1.VolumeDevice), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*corev1.VolumeHealthCondition)(nil), (*core.VolumeHealthCondition)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_VolumeHealthCondition_To_core_VolumeHealthCondition(a.(*corev1.VolumeHealthCondition), b.(*core.VolumeHealthCondition), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.VolumeHealthCondition)(nil), (*corev1.VolumeHealthCondition)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_VolumeHealthCondition_To_v1_VolumeHealthCondition(a.(*core.VolumeHealthCondition), b.(*corev1.VolumeHealthCondition), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*corev1.VolumeHealthStatus)(nil), (*core.VolumeHealthStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1_VolumeHealthStatus_To_core_VolumeHealthStatus(a.(*corev1.VolumeHealthStatus), b.(*core.VolumeHealthStatus), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*core.VolumeHealthStatus)(nil), (*corev1.VolumeHealthStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_core_VolumeHealthStatus_To_v1_VolumeHealthStatus(a.(*core.VolumeHealthStatus), b.(*corev1.VolumeHealthStatus), scope)
 	}); err != nil {
 		return err
 	}
@@ -2802,6 +2882,26 @@ func autoConvert_core_CephFSVolumeSource_To_v1_CephFSVolumeSource(in *core.CephF
 // Convert_core_CephFSVolumeSource_To_v1_CephFSVolumeSource is an autogenerated conversion function.
 func Convert_core_CephFSVolumeSource_To_v1_CephFSVolumeSource(in *core.CephFSVolumeSource, out *corev1.CephFSVolumeSource, s conversion.Scope) error {
 	return autoConvert_core_CephFSVolumeSource_To_v1_CephFSVolumeSource(in, out, s)
+}
+
+func autoConvert_v1_CgroupOptions_To_core_CgroupOptions(in *corev1.CgroupOptions, out *core.CgroupOptions, s conversion.Scope) error {
+	*out = *(*core.CgroupOptions)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_CgroupOptions_To_core_CgroupOptions is an autogenerated conversion function.
+func Convert_v1_CgroupOptions_To_core_CgroupOptions(in *corev1.CgroupOptions, out *core.CgroupOptions, s conversion.Scope) error {
+	return autoConvert_v1_CgroupOptions_To_core_CgroupOptions(in, out, s)
+}
+
+func autoConvert_core_CgroupOptions_To_v1_CgroupOptions(in *core.CgroupOptions, out *corev1.CgroupOptions, s conversion.Scope) error {
+	*out = *(*corev1.CgroupOptions)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_CgroupOptions_To_v1_CgroupOptions is an autogenerated conversion function.
+func Convert_core_CgroupOptions_To_v1_CgroupOptions(in *core.CgroupOptions, out *corev1.CgroupOptions, s conversion.Scope) error {
+	return autoConvert_core_CgroupOptions_To_v1_CgroupOptions(in, out, s)
 }
 
 func autoConvert_v1_CinderPersistentVolumeSource_To_core_CinderPersistentVolumeSource(in *corev1.CinderPersistentVolumeSource, out *core.CinderPersistentVolumeSource, s conversion.Scope) error {
@@ -3798,6 +3898,26 @@ func Convert_core_EventSource_To_v1_EventSource(in *core.EventSource, out *corev
 	return autoConvert_core_EventSource_To_v1_EventSource(in, out, s)
 }
 
+func autoConvert_v1_EvictionResponder_To_core_EvictionResponder(in *corev1.EvictionResponder, out *core.EvictionResponder, s conversion.Scope) error {
+	*out = *(*core.EvictionResponder)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_EvictionResponder_To_core_EvictionResponder is an autogenerated conversion function.
+func Convert_v1_EvictionResponder_To_core_EvictionResponder(in *corev1.EvictionResponder, out *core.EvictionResponder, s conversion.Scope) error {
+	return autoConvert_v1_EvictionResponder_To_core_EvictionResponder(in, out, s)
+}
+
+func autoConvert_core_EvictionResponder_To_v1_EvictionResponder(in *core.EvictionResponder, out *corev1.EvictionResponder, s conversion.Scope) error {
+	*out = *(*corev1.EvictionResponder)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_EvictionResponder_To_v1_EvictionResponder is an autogenerated conversion function.
+func Convert_core_EvictionResponder_To_v1_EvictionResponder(in *core.EvictionResponder, out *corev1.EvictionResponder, s conversion.Scope) error {
+	return autoConvert_core_EvictionResponder_To_v1_EvictionResponder(in, out, s)
+}
+
 func autoConvert_v1_ExecAction_To_core_ExecAction(in *corev1.ExecAction, out *core.ExecAction, s conversion.Scope) error {
 	*out = *(*core.ExecAction)(unsafe.Pointer(in))
 	return nil
@@ -3816,6 +3936,26 @@ func autoConvert_core_ExecAction_To_v1_ExecAction(in *core.ExecAction, out *core
 // Convert_core_ExecAction_To_v1_ExecAction is an autogenerated conversion function.
 func Convert_core_ExecAction_To_v1_ExecAction(in *core.ExecAction, out *corev1.ExecAction, s conversion.Scope) error {
 	return autoConvert_core_ExecAction_To_v1_ExecAction(in, out, s)
+}
+
+func autoConvert_v1_ExtraNodeAllocatableResource_To_core_ExtraNodeAllocatableResource(in *corev1.ExtraNodeAllocatableResource, out *core.ExtraNodeAllocatableResource, s conversion.Scope) error {
+	*out = *(*core.ExtraNodeAllocatableResource)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_ExtraNodeAllocatableResource_To_core_ExtraNodeAllocatableResource is an autogenerated conversion function.
+func Convert_v1_ExtraNodeAllocatableResource_To_core_ExtraNodeAllocatableResource(in *corev1.ExtraNodeAllocatableResource, out *core.ExtraNodeAllocatableResource, s conversion.Scope) error {
+	return autoConvert_v1_ExtraNodeAllocatableResource_To_core_ExtraNodeAllocatableResource(in, out, s)
+}
+
+func autoConvert_core_ExtraNodeAllocatableResource_To_v1_ExtraNodeAllocatableResource(in *core.ExtraNodeAllocatableResource, out *corev1.ExtraNodeAllocatableResource, s conversion.Scope) error {
+	*out = *(*corev1.ExtraNodeAllocatableResource)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_ExtraNodeAllocatableResource_To_v1_ExtraNodeAllocatableResource is an autogenerated conversion function.
+func Convert_core_ExtraNodeAllocatableResource_To_v1_ExtraNodeAllocatableResource(in *core.ExtraNodeAllocatableResource, out *corev1.ExtraNodeAllocatableResource, s conversion.Scope) error {
+	return autoConvert_core_ExtraNodeAllocatableResource_To_v1_ExtraNodeAllocatableResource(in, out, s)
 }
 
 func autoConvert_v1_FCVolumeSource_To_core_FCVolumeSource(in *corev1.FCVolumeSource, out *core.FCVolumeSource, s conversion.Scope) error {
@@ -4714,26 +4854,6 @@ func Convert_core_NodeAffinity_To_v1_NodeAffinity(in *core.NodeAffinity, out *co
 	return autoConvert_core_NodeAffinity_To_v1_NodeAffinity(in, out, s)
 }
 
-func autoConvert_v1_NodeAllocatableResourceClaimStatus_To_core_NodeAllocatableResourceClaimStatus(in *corev1.NodeAllocatableResourceClaimStatus, out *core.NodeAllocatableResourceClaimStatus, s conversion.Scope) error {
-	*out = *(*core.NodeAllocatableResourceClaimStatus)(unsafe.Pointer(in))
-	return nil
-}
-
-// Convert_v1_NodeAllocatableResourceClaimStatus_To_core_NodeAllocatableResourceClaimStatus is an autogenerated conversion function.
-func Convert_v1_NodeAllocatableResourceClaimStatus_To_core_NodeAllocatableResourceClaimStatus(in *corev1.NodeAllocatableResourceClaimStatus, out *core.NodeAllocatableResourceClaimStatus, s conversion.Scope) error {
-	return autoConvert_v1_NodeAllocatableResourceClaimStatus_To_core_NodeAllocatableResourceClaimStatus(in, out, s)
-}
-
-func autoConvert_core_NodeAllocatableResourceClaimStatus_To_v1_NodeAllocatableResourceClaimStatus(in *core.NodeAllocatableResourceClaimStatus, out *corev1.NodeAllocatableResourceClaimStatus, s conversion.Scope) error {
-	*out = *(*corev1.NodeAllocatableResourceClaimStatus)(unsafe.Pointer(in))
-	return nil
-}
-
-// Convert_core_NodeAllocatableResourceClaimStatus_To_v1_NodeAllocatableResourceClaimStatus is an autogenerated conversion function.
-func Convert_core_NodeAllocatableResourceClaimStatus_To_v1_NodeAllocatableResourceClaimStatus(in *core.NodeAllocatableResourceClaimStatus, out *corev1.NodeAllocatableResourceClaimStatus, s conversion.Scope) error {
-	return autoConvert_core_NodeAllocatableResourceClaimStatus_To_v1_NodeAllocatableResourceClaimStatus(in, out, s)
-}
-
 func autoConvert_v1_NodeCondition_To_core_NodeCondition(in *corev1.NodeCondition, out *core.NodeCondition, s conversion.Scope) error {
 	*out = *(*core.NodeCondition)(unsafe.Pointer(in))
 	return nil
@@ -4874,6 +4994,26 @@ func autoConvert_core_NodeList_To_v1_NodeList(in *core.NodeList, out *corev1.Nod
 // Convert_core_NodeList_To_v1_NodeList is an autogenerated conversion function.
 func Convert_core_NodeList_To_v1_NodeList(in *core.NodeList, out *corev1.NodeList, s conversion.Scope) error {
 	return autoConvert_core_NodeList_To_v1_NodeList(in, out, s)
+}
+
+func autoConvert_v1_NodePodPreemptionPolicy_To_core_NodePodPreemptionPolicy(in *corev1.NodePodPreemptionPolicy, out *core.NodePodPreemptionPolicy, s conversion.Scope) error {
+	*out = *(*core.NodePodPreemptionPolicy)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_NodePodPreemptionPolicy_To_core_NodePodPreemptionPolicy is an autogenerated conversion function.
+func Convert_v1_NodePodPreemptionPolicy_To_core_NodePodPreemptionPolicy(in *corev1.NodePodPreemptionPolicy, out *core.NodePodPreemptionPolicy, s conversion.Scope) error {
+	return autoConvert_v1_NodePodPreemptionPolicy_To_core_NodePodPreemptionPolicy(in, out, s)
+}
+
+func autoConvert_core_NodePodPreemptionPolicy_To_v1_NodePodPreemptionPolicy(in *core.NodePodPreemptionPolicy, out *corev1.NodePodPreemptionPolicy, s conversion.Scope) error {
+	*out = *(*corev1.NodePodPreemptionPolicy)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_NodePodPreemptionPolicy_To_v1_NodePodPreemptionPolicy is an autogenerated conversion function.
+func Convert_core_NodePodPreemptionPolicy_To_v1_NodePodPreemptionPolicy(in *core.NodePodPreemptionPolicy, out *corev1.NodePodPreemptionPolicy, s conversion.Scope) error {
+	return autoConvert_core_NodePodPreemptionPolicy_To_v1_NodePodPreemptionPolicy(in, out, s)
 }
 
 func autoConvert_v1_NodeProxyOptions_To_core_NodeProxyOptions(in *corev1.NodeProxyOptions, out *core.NodeProxyOptions, s conversion.Scope) error {
@@ -5022,6 +5162,7 @@ func autoConvert_v1_NodeSpec_To_core_NodeSpec(in *corev1.NodeSpec, out *core.Nod
 	out.Taints = *(*[]core.Taint)(unsafe.Pointer(&in.Taints))
 	out.ConfigSource = (*core.NodeConfigSource)(unsafe.Pointer(in.ConfigSource))
 	out.DoNotUseExternalID = in.DoNotUseExternalID
+	out.PodPreemptionPolicy = (*core.NodePodPreemptionPolicy)(unsafe.Pointer(in.PodPreemptionPolicy))
 	return nil
 }
 
@@ -5032,6 +5173,7 @@ func autoConvert_core_NodeSpec_To_v1_NodeSpec(in *core.NodeSpec, out *corev1.Nod
 	out.Taints = *(*[]corev1.Taint)(unsafe.Pointer(&in.Taints))
 	out.ConfigSource = (*corev1.NodeConfigSource)(unsafe.Pointer(in.ConfigSource))
 	out.DoNotUseExternalID = in.DoNotUseExternalID
+	out.PodPreemptionPolicy = (*corev1.NodePodPreemptionPolicy)(unsafe.Pointer(in.PodPreemptionPolicy))
 	return nil
 }
 
@@ -6255,6 +6397,26 @@ func autoConvert_core_PodTemplateSpec_To_v1_PodTemplateSpec(in *core.PodTemplate
 	return nil
 }
 
+func autoConvert_v1_PodVolumeStatus_To_core_PodVolumeStatus(in *corev1.PodVolumeStatus, out *core.PodVolumeStatus, s conversion.Scope) error {
+	*out = *(*core.PodVolumeStatus)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_PodVolumeStatus_To_core_PodVolumeStatus is an autogenerated conversion function.
+func Convert_v1_PodVolumeStatus_To_core_PodVolumeStatus(in *corev1.PodVolumeStatus, out *core.PodVolumeStatus, s conversion.Scope) error {
+	return autoConvert_v1_PodVolumeStatus_To_core_PodVolumeStatus(in, out, s)
+}
+
+func autoConvert_core_PodVolumeStatus_To_v1_PodVolumeStatus(in *core.PodVolumeStatus, out *corev1.PodVolumeStatus, s conversion.Scope) error {
+	*out = *(*corev1.PodVolumeStatus)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_PodVolumeStatus_To_v1_PodVolumeStatus is an autogenerated conversion function.
+func Convert_core_PodVolumeStatus_To_v1_PodVolumeStatus(in *core.PodVolumeStatus, out *corev1.PodVolumeStatus, s conversion.Scope) error {
+	return autoConvert_core_PodVolumeStatus_To_v1_PodVolumeStatus(in, out, s)
+}
+
 func autoConvert_v1_PortStatus_To_core_PortStatus(in *corev1.PortStatus, out *core.PortStatus, s conversion.Scope) error {
 	*out = *(*core.PortStatus)(unsafe.Pointer(in))
 	return nil
@@ -7111,6 +7273,46 @@ func Convert_core_SecurityContext_To_v1_SecurityContext(in *core.SecurityContext
 	return autoConvert_core_SecurityContext_To_v1_SecurityContext(in, out, s)
 }
 
+func autoConvert_v1_SecurityProfileOCI_To_core_SecurityProfileOCI(in *corev1.SecurityProfileOCI, out *core.SecurityProfileOCI, s conversion.Scope) error {
+	*out = *(*core.SecurityProfileOCI)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_SecurityProfileOCI_To_core_SecurityProfileOCI is an autogenerated conversion function.
+func Convert_v1_SecurityProfileOCI_To_core_SecurityProfileOCI(in *corev1.SecurityProfileOCI, out *core.SecurityProfileOCI, s conversion.Scope) error {
+	return autoConvert_v1_SecurityProfileOCI_To_core_SecurityProfileOCI(in, out, s)
+}
+
+func autoConvert_core_SecurityProfileOCI_To_v1_SecurityProfileOCI(in *core.SecurityProfileOCI, out *corev1.SecurityProfileOCI, s conversion.Scope) error {
+	*out = *(*corev1.SecurityProfileOCI)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_SecurityProfileOCI_To_v1_SecurityProfileOCI is an autogenerated conversion function.
+func Convert_core_SecurityProfileOCI_To_v1_SecurityProfileOCI(in *core.SecurityProfileOCI, out *corev1.SecurityProfileOCI, s conversion.Scope) error {
+	return autoConvert_core_SecurityProfileOCI_To_v1_SecurityProfileOCI(in, out, s)
+}
+
+func autoConvert_v1_SecurityProfileOCIBase_To_core_SecurityProfileOCIBase(in *corev1.SecurityProfileOCIBase, out *core.SecurityProfileOCIBase, s conversion.Scope) error {
+	*out = *(*core.SecurityProfileOCIBase)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_SecurityProfileOCIBase_To_core_SecurityProfileOCIBase is an autogenerated conversion function.
+func Convert_v1_SecurityProfileOCIBase_To_core_SecurityProfileOCIBase(in *corev1.SecurityProfileOCIBase, out *core.SecurityProfileOCIBase, s conversion.Scope) error {
+	return autoConvert_v1_SecurityProfileOCIBase_To_core_SecurityProfileOCIBase(in, out, s)
+}
+
+func autoConvert_core_SecurityProfileOCIBase_To_v1_SecurityProfileOCIBase(in *core.SecurityProfileOCIBase, out *corev1.SecurityProfileOCIBase, s conversion.Scope) error {
+	*out = *(*corev1.SecurityProfileOCIBase)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_SecurityProfileOCIBase_To_v1_SecurityProfileOCIBase is an autogenerated conversion function.
+func Convert_core_SecurityProfileOCIBase_To_v1_SecurityProfileOCIBase(in *core.SecurityProfileOCIBase, out *corev1.SecurityProfileOCIBase, s conversion.Scope) error {
+	return autoConvert_core_SecurityProfileOCIBase_To_v1_SecurityProfileOCIBase(in, out, s)
+}
+
 func autoConvert_v1_SerializedReference_To_core_SerializedReference(in *corev1.SerializedReference, out *core.SerializedReference, s conversion.Scope) error {
 	if err := Convert_v1_ObjectReference_To_core_ObjectReference(&in.Reference, &out.Reference, s); err != nil {
 		return err
@@ -7653,6 +7855,46 @@ func autoConvert_core_VolumeDevice_To_v1_VolumeDevice(in *core.VolumeDevice, out
 // Convert_core_VolumeDevice_To_v1_VolumeDevice is an autogenerated conversion function.
 func Convert_core_VolumeDevice_To_v1_VolumeDevice(in *core.VolumeDevice, out *corev1.VolumeDevice, s conversion.Scope) error {
 	return autoConvert_core_VolumeDevice_To_v1_VolumeDevice(in, out, s)
+}
+
+func autoConvert_v1_VolumeHealthCondition_To_core_VolumeHealthCondition(in *corev1.VolumeHealthCondition, out *core.VolumeHealthCondition, s conversion.Scope) error {
+	*out = *(*core.VolumeHealthCondition)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_VolumeHealthCondition_To_core_VolumeHealthCondition is an autogenerated conversion function.
+func Convert_v1_VolumeHealthCondition_To_core_VolumeHealthCondition(in *corev1.VolumeHealthCondition, out *core.VolumeHealthCondition, s conversion.Scope) error {
+	return autoConvert_v1_VolumeHealthCondition_To_core_VolumeHealthCondition(in, out, s)
+}
+
+func autoConvert_core_VolumeHealthCondition_To_v1_VolumeHealthCondition(in *core.VolumeHealthCondition, out *corev1.VolumeHealthCondition, s conversion.Scope) error {
+	*out = *(*corev1.VolumeHealthCondition)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_VolumeHealthCondition_To_v1_VolumeHealthCondition is an autogenerated conversion function.
+func Convert_core_VolumeHealthCondition_To_v1_VolumeHealthCondition(in *core.VolumeHealthCondition, out *corev1.VolumeHealthCondition, s conversion.Scope) error {
+	return autoConvert_core_VolumeHealthCondition_To_v1_VolumeHealthCondition(in, out, s)
+}
+
+func autoConvert_v1_VolumeHealthStatus_To_core_VolumeHealthStatus(in *corev1.VolumeHealthStatus, out *core.VolumeHealthStatus, s conversion.Scope) error {
+	*out = *(*core.VolumeHealthStatus)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1_VolumeHealthStatus_To_core_VolumeHealthStatus is an autogenerated conversion function.
+func Convert_v1_VolumeHealthStatus_To_core_VolumeHealthStatus(in *corev1.VolumeHealthStatus, out *core.VolumeHealthStatus, s conversion.Scope) error {
+	return autoConvert_v1_VolumeHealthStatus_To_core_VolumeHealthStatus(in, out, s)
+}
+
+func autoConvert_core_VolumeHealthStatus_To_v1_VolumeHealthStatus(in *core.VolumeHealthStatus, out *corev1.VolumeHealthStatus, s conversion.Scope) error {
+	*out = *(*corev1.VolumeHealthStatus)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_core_VolumeHealthStatus_To_v1_VolumeHealthStatus is an autogenerated conversion function.
+func Convert_core_VolumeHealthStatus_To_v1_VolumeHealthStatus(in *core.VolumeHealthStatus, out *corev1.VolumeHealthStatus, s conversion.Scope) error {
+	return autoConvert_core_VolumeHealthStatus_To_v1_VolumeHealthStatus(in, out, s)
 }
 
 func autoConvert_v1_VolumeMount_To_core_VolumeMount(in *corev1.VolumeMount, out *core.VolumeMount, s conversion.Scope) error {

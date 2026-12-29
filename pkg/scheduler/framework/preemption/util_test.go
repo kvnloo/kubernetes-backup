@@ -24,7 +24,6 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
-	schedulingapi "k8s.io/api/scheduling/v1alpha3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -37,16 +36,25 @@ func TestFilterVictimsWithPDBViolation(t *testing.T) {
 		return pi
 	}
 
-	viNoPDBMatch := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p1").Label("app", "foo").Obj())}}
-	viMatchPDB := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p1").Namespace(metav1.NamespaceDefault).Label("app", "foo").Obj())}}
-	viMatchPDB2 := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p2").Namespace(metav1.NamespaceDefault).Label("app", "foo").Obj())}}
+	viNoPDBMatch := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p1").Label("app", "foo").Obj())}, keyType: fwk.PodKeyType}
+	viMatchPDB := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p1").Namespace(metav1.NamespaceDefault).Label("app", "foo").Obj())}, keyType: fwk.PodKeyType}
+	viMatchPDB2 := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p2").Namespace(metav1.NamespaceDefault).Label("app", "foo").Obj())}, keyType: fwk.PodKeyType}
+	viNoLabels := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p1").Namespace(metav1.NamespaceDefault).Obj())}, keyType: fwk.PodKeyType}
 	viPodGroup := &victim{
 		pods: []fwk.PodInfo{
 			newPodInfo(st.MakePod().Name("p1").Namespace(metav1.NamespaceDefault).Label("app", "foo").Obj()),
 			newPodInfo(st.MakePod().Name("p2").Namespace(metav1.NamespaceDefault).Label("app", "foo").Obj()),
 		},
+		keyType: fwk.PodKeyType,
 	}
-	viMatchMultiplePDBs := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p1").Namespace(metav1.NamespaceDefault).Label("app", "foo").Label("tier", "backend").Obj())}}
+	viMatchMultiplePDBs := &victim{pods: []fwk.PodInfo{newPodInfo(st.MakePod().Name("p1").Namespace(metav1.NamespaceDefault).Label("app", "foo").Label("tier", "backend").Obj())}, keyType: fwk.PodKeyType}
+	viPodGroupMultiPDB := &victim{
+		pods: []fwk.PodInfo{
+			newPodInfo(st.MakePod().Name("p1").Namespace(metav1.NamespaceDefault).Label("app", "foo").Label("tier", "backend").Obj()),
+			newPodInfo(st.MakePod().Name("p2").Namespace(metav1.NamespaceDefault).Label("app", "foo").Obj()),
+		},
+		keyType: fwk.PodGroupKeyType,
+	}
 
 	tests := []struct {
 		name                 string
@@ -203,7 +211,29 @@ func TestFilterVictimsWithPDBViolation(t *testing.T) {
 				{
 					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
 					Spec: policy.PodDisruptionBudgetSpec{
-						Selector: &metav1.LabelSelector{}, // matches nothing
+						Selector: &metav1.LabelSelector{},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viMatchPDB,
+					ViolateCount: 1,
+				},
+			},
+			expectedNonViolating: nil,
+		},
+		{
+			name:    "PDB with nil selector",
+			victims: []*victim{viMatchPDB},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: nil,
 					},
 					Status: policy.PodDisruptionBudgetStatus{
 						DisruptionsAllowed: 0,
@@ -212,6 +242,74 @@ func TestFilterVictimsWithPDBViolation(t *testing.T) {
 			},
 			expectedViolating:    nil,
 			expectedNonViolating: []*victim{viMatchPDB},
+		},
+		{
+			name:    "unlabeled victim with empty PDB selector",
+			victims: []*victim{viNoLabels},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viNoLabels,
+					ViolateCount: 1,
+				},
+			},
+			expectedNonViolating: nil,
+		},
+		{
+			name:    "unlabeled victim with nil PDB selector",
+			victims: []*victim{viNoLabels},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: nil,
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+			},
+			expectedViolating:    nil,
+			expectedNonViolating: []*victim{viNoLabels},
+		},
+		{
+			name:    "unlabeled victim matching PDB",
+			victims: []*victim{viNoLabels},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{
+							MatchExpressions: []metav1.LabelSelectorRequirement{
+								{
+									Key:      "app",
+									Operator: metav1.LabelSelectorOpDoesNotExist,
+								},
+							},
+						},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viNoLabels,
+					ViolateCount: 1,
+				},
+			},
+			expectedNonViolating: nil,
 		},
 		{
 			name:    "Multiple PDBs",
@@ -244,6 +342,174 @@ func TestFilterVictimsWithPDBViolation(t *testing.T) {
 			},
 			expectedNonViolating: nil,
 		},
+		{
+			name:    "victim matching multiple PDBs consumes disruptions from all of them, even when the violated PDB is listed first",
+			victims: []*victim{viMatchMultiplePDBs, viMatchPDB2},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foo"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 1,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viMatchMultiplePDBs,
+					ViolateCount: 1,
+				},
+				{
+					Victim:       viMatchPDB2,
+					ViolateCount: 1,
+				},
+			},
+			expectedNonViolating: nil,
+		},
+		{
+			name:    "victim matching multiple PDBs consumes disruptions from all of them, even when the violated PDB is listed last",
+			victims: []*victim{viMatchMultiplePDBs, viMatchPDB2},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foo"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 1,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viMatchMultiplePDBs,
+					ViolateCount: 1,
+				},
+				{
+					Victim:       viMatchPDB2,
+					ViolateCount: 1,
+				},
+			},
+			expectedNonViolating: nil,
+		},
+		{
+			name:    "podgroup victim with a pod matching multiple PDBs consumes disruptions from all of them, even when the violated PDB is listed first",
+			victims: []*victim{viPodGroupMultiPDB},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foo"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 1,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viPodGroupMultiPDB,
+					ViolateCount: 2,
+				},
+			},
+			expectedNonViolating: nil,
+		},
+		{
+			name:    "victim matching multiple PDBs still consumes disruptions from other PDBs when the first is in DisruptedPods",
+			victims: []*victim{viMatchMultiplePDBs, viMatchPDB2},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+						DisruptedPods:      map[string]metav1.Time{"p1": {}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foo"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 1,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viMatchPDB2,
+					ViolateCount: 1,
+				},
+			},
+			expectedNonViolating: []*victim{viMatchMultiplePDBs},
+		},
+		{
+			name:    "victim violating multiple PDBs is counted once while consuming disruptions from all of them",
+			victims: []*victim{viMatchMultiplePDBs, viMatchPDB2},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault},
+					Spec: policy.PodDisruptionBudgetSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foo"}},
+					},
+					Status: policy.PodDisruptionBudgetStatus{
+						DisruptionsAllowed: 0,
+					},
+				},
+			},
+			expectedViolating: []ViolatingVictim[*victim]{
+				{
+					Victim:       viMatchMultiplePDBs,
+					ViolateCount: 1,
+				},
+				{
+					Victim:       viMatchPDB2,
+					ViolateCount: 1,
+				},
+			},
+			expectedNonViolating: nil,
+		},
 	}
 
 	for _, tt := range tests {
@@ -271,53 +537,46 @@ func TestMoreImportantVictim(t *testing.T) {
 	before := &metav1.Time{Time: time.Unix(500, 0)}
 
 	tests := []struct {
-		name                   string
-		vi1                    *victim
-		vi2                    *victim
-		genericWorkloadEnabled bool
-		want                   bool
+		name string
+		vi1  *victim
+		vi2  *victim
+		want bool
 	}{
 		{
-			name:                   "vi1 has higher priority",
-			vi1:                    &victim{priority: 20},
-			vi2:                    &victim{priority: 10},
-			genericWorkloadEnabled: true,
-			want:                   true,
+			name: "vi1 has higher priority",
+			vi1:  &victim{priority: 20, keyType: fwk.PodKeyType},
+			vi2:  &victim{priority: 10, keyType: fwk.PodKeyType},
+			want: true,
 		},
 		{
-			name:                   "vi2 has higher priority",
-			vi1:                    &victim{priority: 10},
-			vi2:                    &victim{priority: 20},
-			genericWorkloadEnabled: true,
-			want:                   false,
+			name: "vi2 has higher priority",
+			vi1:  &victim{priority: 10, keyType: fwk.PodKeyType},
+			vi2:  &victim{priority: 20, keyType: fwk.PodKeyType},
+			want: false,
 		},
 		{
-			name:                   "vi1 is PG, vi2 is Pod, same priority",
-			vi1:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())}},
-			vi2:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}},
-			genericWorkloadEnabled: true,
-			want:                   true,
+			name: "vi1 is PG, vi2 is Pod, same priority",
+			vi1:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())}, keyType: fwk.PodGroupKeyType},
+			vi2:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, keyType: fwk.PodKeyType},
+			want: true,
 		},
 		{
-			name:                   "vi1 is Pod, vi2 is PG, same priority",
-			vi1:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}},
-			vi2:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())}},
-			genericWorkloadEnabled: true,
-			want:                   false,
+			name: "vi1 is Pod, vi2 is PG, same priority",
+			vi1:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, keyType: fwk.PodKeyType},
+			vi2:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())}, keyType: fwk.PodGroupKeyType},
+			want: false,
 		},
 		{
-			name:                   "both Pods, vi1 older",
-			vi1:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: before},
-			vi2:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: now},
-			genericWorkloadEnabled: true,
-			want:                   true,
+			name: "both Pods, vi1 older",
+			vi1:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: before, keyType: fwk.PodKeyType},
+			vi2:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: now, keyType: fwk.PodKeyType},
+			want: true,
 		},
 		{
-			name:                   "both Pods, vi2 older",
-			vi1:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: now},
-			vi2:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: before},
-			genericWorkloadEnabled: true,
-			want:                   false,
+			name: "both Pods, vi2 older",
+			vi1:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: now, keyType: fwk.PodKeyType},
+			vi2:  &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: before, keyType: fwk.PodKeyType},
+			want: false,
 		},
 		{
 			name: "both PGs, vi1 larger",
@@ -327,15 +586,16 @@ func TestMoreImportantVictim(t *testing.T) {
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
+				keyType: fwk.PodGroupKeyType,
 			},
 			vi2: &victim{
 				priority: 10,
 				pods: []fwk.PodInfo{
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
+				keyType: fwk.PodGroupKeyType,
 			},
-			genericWorkloadEnabled: true,
-			want:                   true,
+			want: true,
 		},
 		{
 			name: "both PGs, vi2 larger",
@@ -344,6 +604,7 @@ func TestMoreImportantVictim(t *testing.T) {
 				pods: []fwk.PodInfo{
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
+				keyType: fwk.PodGroupKeyType,
 			},
 			vi2: &victim{
 				priority: 10,
@@ -351,9 +612,9 @@ func TestMoreImportantVictim(t *testing.T) {
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
+				keyType: fwk.PodGroupKeyType,
 			},
-			genericWorkloadEnabled: true,
-			want:                   false,
+			want: false,
 		},
 		{
 			name: "both PGs, same size, vi1 older",
@@ -364,6 +625,7 @@ func TestMoreImportantVictim(t *testing.T) {
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
 				earliestStartTime: before,
+				keyType:           fwk.PodGroupKeyType,
 			},
 			vi2: &victim{
 				priority: 10,
@@ -372,9 +634,9 @@ func TestMoreImportantVictim(t *testing.T) {
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
 				earliestStartTime: now,
+				keyType:           fwk.PodGroupKeyType,
 			},
-			genericWorkloadEnabled: true,
-			want:                   true,
+			want: true,
 		},
 		{
 			name: "both PGs, same size, vi2 older",
@@ -385,6 +647,7 @@ func TestMoreImportantVictim(t *testing.T) {
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
 				earliestStartTime: now,
+				keyType:           fwk.PodGroupKeyType,
 			},
 			vi2: &victim{
 				priority: 10,
@@ -393,56 +656,319 @@ func TestMoreImportantVictim(t *testing.T) {
 					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
 				},
 				earliestStartTime: before,
+				keyType:           fwk.PodGroupKeyType,
 			},
-			genericWorkloadEnabled: true,
-			want:                   false,
+			want: false,
 		},
 		{
-			name: "GenereicWorkload disabled: vi1 is larger PodGroup but newer, vi2 is older Pod — start time wins",
+			name: "CPG vs Pod, same priority (CPG wins)",
 			vi1: &victim{
-				priority:          10,
-				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj()), newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
-				earliestStartTime: now,
+				priority: 10,
+				keyType:  fwk.CompositePodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
 			},
-			vi2:                    &victim{priority: 10, pods: []fwk.PodInfo{newPodInfo(st.MakePod().Obj())}, earliestStartTime: before},
-			genericWorkloadEnabled: false,
-			want:                   false,
+			vi2: &victim{
+				priority: 10,
+				keyType:  fwk.PodKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().Obj())},
+			},
+			want: true,
 		},
 		{
-			name: "GenereicWorkload disabled: both PGs, vi1 larger but newer — start time wins",
+			name: "Pod vs CPG, same priority (CPG wins)",
+			vi1: &victim{
+				priority: 10,
+				keyType:  fwk.PodKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().Obj())},
+			},
+			vi2: &victim{
+				priority: 10,
+				keyType:  fwk.CompositePodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			want: false,
+		},
+		{
+			name: "CPG vs PG, same priority (CPG wins)",
+			vi1: &victim{
+				priority: 10,
+				keyType:  fwk.CompositePodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			vi2: &victim{
+				priority: 10,
+				keyType:  fwk.PodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			want: true,
+		},
+		{
+			name: "PG vs CPG, same priority (CPG wins)",
+			vi1: &victim{
+				priority: 10,
+				keyType:  fwk.PodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			vi2: &victim{
+				priority: 10,
+				keyType:  fwk.CompositePodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			want: false,
+		},
+		{
+			name: "CPG vs PG, PG higher priority (higher priority wins)",
+			vi1: &victim{
+				priority: 10,
+				keyType:  fwk.CompositePodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			vi2: &victim{
+				priority: 20,
+				keyType:  fwk.PodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			want: false,
+		},
+		{
+			name: "PG vs CPG, PG higher priority (higher priority wins)",
+			vi1: &victim{
+				priority: 20,
+				keyType:  fwk.PodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			vi2: &victim{
+				priority: 10,
+				keyType:  fwk.CompositePodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			want: true,
+		},
+		{
+			name: "CPG vs PG, CPG smaller size, same priority (CPG rank wins over size)",
+			vi1: &victim{
+				priority: 10,
+				keyType:  fwk.CompositePodGroupKeyType,
+				pods:     []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+			},
+			vi2: &victim{
+				priority: 10,
+				keyType:  fwk.PodGroupKeyType,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+			},
+			want: true,
+		},
+		{
+			name: "CPG vs PG, CPG newer start time, same priority (CPG rank wins over start time)",
 			vi1: &victim{
 				priority:          10,
-				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj()), newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
+				keyType:           fwk.CompositePodGroupKeyType,
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
 				earliestStartTime: now,
 			},
 			vi2: &victim{
 				priority:          10,
+				keyType:           fwk.PodGroupKeyType,
 				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
 				earliestStartTime: before,
 			},
-			genericWorkloadEnabled: false,
-			want:                   false,
+			want: true,
 		},
 		{
-			name: "GenereicWorkload disabled: both PGs, vi1 larger and older — start time wins",
+			name: "both CPGs, vi1 larger (larger size wins)",
 			vi1: &victim{
-				priority:          10,
-				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj()), newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
-				earliestStartTime: before,
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				keyType: fwk.CompositePodGroupKeyType,
 			},
 			vi2: &victim{
-				priority:          10,
-				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().PodGroupName("pg").Obj())},
-				earliestStartTime: now,
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				keyType: fwk.CompositePodGroupKeyType,
 			},
-			genericWorkloadEnabled: false,
-			want:                   true,
+			want: true,
+		},
+		{
+			name: "both CPGs, vi2 larger (larger size wins)",
+			vi1: &victim{
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				keyType: fwk.CompositePodGroupKeyType,
+			},
+			vi2: &victim{
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				keyType: fwk.CompositePodGroupKeyType,
+			},
+			want: false,
+		},
+		{
+			name: "both CPGs, same size, vi1 older (earlier start time wins)",
+			vi1: &victim{
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				earliestStartTime: before,
+				keyType:           fwk.CompositePodGroupKeyType,
+			},
+			vi2: &victim{
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				earliestStartTime: now,
+				keyType:           fwk.CompositePodGroupKeyType,
+			},
+			want: true,
+		},
+		{
+			name: "both CPGs, same size, vi2 older (earlier start time wins)",
+			vi1: &victim{
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				earliestStartTime: now,
+				keyType:           fwk.CompositePodGroupKeyType,
+			},
+			vi2: &victim{
+				priority: 10,
+				pods: []fwk.PodInfo{
+					newPodInfo(st.MakePod().PodGroupName("pg").Obj()),
+				},
+				earliestStartTime: before,
+				keyType:           fwk.CompositePodGroupKeyType,
+			},
+			want: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := MoreImportantVictim(tt.vi1, tt.vi2, tt.genericWorkloadEnabled)
+			got := MoreImportantVictim(tt.vi1, tt.vi2)
+			if got != tt.want {
+				t.Errorf("MoreImportantVictim() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLessByStartTimeThenIdentity(t *testing.T) {
+	newPodInfo := func(p *v1.Pod) fwk.PodInfo {
+		pi, _ := framework.NewPodInfo(p)
+		return pi
+	}
+
+	now := &metav1.Time{Time: time.Unix(1000, 0)}
+	before := &metav1.Time{Time: time.Unix(500, 0)}
+
+	tests := []struct {
+		name string
+		vi1  *victim
+		vi2  *victim
+		want bool
+	}{
+		{
+			name: "earlier start time wins",
+			vi1: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("a").UID("uid-a").Obj())},
+				earliestStartTime: before,
+				keyType:           fwk.PodKeyType,
+			},
+			vi2: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("b").UID("uid-b").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			want: true,
+		},
+		{
+			name: "later start time loses",
+			vi1: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("a").UID("uid-a").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			vi2: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("b").UID("uid-b").Obj())},
+				earliestStartTime: before,
+				keyType:           fwk.PodKeyType,
+			},
+			want: false,
+		},
+		{
+			name: "equal start time, lower UID wins",
+			vi1: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("a").UID("aaa").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			vi2: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("b").UID("zzz").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			want: true,
+		},
+		{
+			name: "equal start time, higher UID loses",
+			vi1: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("a").UID("zzz").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			vi2: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("b").UID("aaa").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			want: false,
+		},
+		{
+			name: "equal start time, equal UID returns false",
+			vi1: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("a").UID("same-uid").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			vi2: &victim{
+				pods:              []fwk.PodInfo{newPodInfo(st.MakePod().Name("b").UID("same-uid").Obj())},
+				earliestStartTime: now,
+				keyType:           fwk.PodKeyType,
+			},
+			want: false,
+		},
+		{
+			name: "nil start times, falls back to UID comparison",
+			vi1: &victim{
+				pods:    []fwk.PodInfo{newPodInfo(st.MakePod().Name("a").UID("aaa").Obj())},
+				keyType: fwk.PodKeyType,
+			},
+			vi2: &victim{
+				pods:    []fwk.PodInfo{newPodInfo(st.MakePod().Name("b").UID("zzz").Obj())},
+				keyType: fwk.PodKeyType,
+			},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := MoreImportantVictim(tt.vi1, tt.vi2)
 			if got != tt.want {
 				t.Errorf("MoreImportantVictim() = %v, want %v", got, tt.want)
 			}
@@ -497,59 +1023,6 @@ func TestPodTerminatingByPreemption(t *testing.T) {
 			got := PodTerminatingByPreemption(tt.pod)
 			if got != tt.want {
 				t.Errorf("PodTerminatingByPreemption() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestGetPodPriority(t *testing.T) {
-	tests := []struct {
-		name             string
-		pod              *v1.Pod
-		podGroupLister   fwk.PodGroupLister
-		expectedPriority int32
-	}{
-		{
-			name:             "pod without PodGroup returns pod priority",
-			pod:              st.MakePod().Name("p1").Priority(10).Obj(),
-			podGroupLister:   &mockPodGroupLister{},
-			expectedPriority: 10,
-		},
-		{
-			name: "pod with PodGroup returns PodGroup priority instead of pod priority",
-			pod:  st.MakePod().Name("p2").Priority(10).PodGroupName("pg1").Obj(),
-			podGroupLister: &mockPodGroupLister{
-				podGroups: map[string]*schedulingapi.PodGroup{
-					"pg1": st.MakePodGroup().Name("pg1").Priority(50).Obj(),
-				},
-			},
-			expectedPriority: 50,
-		},
-		{
-			name:             "pod with PodGroup but nil PodGroupLister falls back to pod priority",
-			pod:              st.MakePod().Name("p4").Priority(20).PodGroupName("pg1").Obj(),
-			podGroupLister:   nil,
-			expectedPriority: 20,
-		},
-		{
-			name:             "pod with PodGroup but PodGroup not found in lister falls back to pod priority",
-			pod:              st.MakePod().Name("p5").Priority(30).PodGroupName("missing-pg").Obj(),
-			podGroupLister:   &mockPodGroupLister{podGroups: map[string]*schedulingapi.PodGroup{}},
-			expectedPriority: 30,
-		},
-		{
-			name:             "pod with nil priority and without PodGroup returns zero priority",
-			pod:              st.MakePod().Name("p6").Obj(),
-			podGroupLister:   &mockPodGroupLister{},
-			expectedPriority: 0,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := GetPodPriority(tt.pod, tt.podGroupLister)
-			if got != tt.expectedPriority {
-				t.Errorf("GetPodPriority() = %v, want %v", got, tt.expectedPriority)
 			}
 		})
 	}

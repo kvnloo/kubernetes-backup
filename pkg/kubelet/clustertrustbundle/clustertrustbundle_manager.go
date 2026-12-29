@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	certificatesv1 "k8s.io/api/certificates/v1"
 	certificatesv1alpha1 "k8s.io/api/certificates/v1alpha1"
 	certificatesv1beta1 "k8s.io/api/certificates/v1beta1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,7 +48,7 @@ const (
 
 // clusterTrustBundle is a type constraint for version-independent ClusterTrustBundle API
 type clusterTrustBundle interface {
-	certificatesv1alpha1.ClusterTrustBundle | certificatesv1beta1.ClusterTrustBundle
+	certificatesv1alpha1.ClusterTrustBundle | certificatesv1beta1.ClusterTrustBundle | certificatesv1.ClusterTrustBundle
 }
 
 // clusterTrustBundlesLister is an API-verion independent ClusterTrustBundles lister
@@ -63,8 +64,8 @@ type clusterTrustBundleHandlers[T clusterTrustBundle] interface {
 }
 
 type alphaClusterTrustBundleHandlers struct{}
-
 type betaClusterTrustBundleHandlers struct{}
+type gaClusterTrustBundleHandlers struct{}
 
 func (b *alphaClusterTrustBundleHandlers) GetName(ctb *certificatesv1alpha1.ClusterTrustBundle) string {
 	return ctb.Name
@@ -78,7 +79,7 @@ func (b *alphaClusterTrustBundleHandlers) GetTrustBundle(ctb *certificatesv1alph
 	return ctb.Spec.TrustBundle
 }
 
-func (b betaClusterTrustBundleHandlers) GetName(ctb *certificatesv1beta1.ClusterTrustBundle) string {
+func (b *betaClusterTrustBundleHandlers) GetName(ctb *certificatesv1beta1.ClusterTrustBundle) string {
 	return ctb.Name
 }
 
@@ -87,6 +88,18 @@ func (b *betaClusterTrustBundleHandlers) GetSignerName(ctb *certificatesv1beta1.
 }
 
 func (b *betaClusterTrustBundleHandlers) GetTrustBundle(ctb *certificatesv1beta1.ClusterTrustBundle) string {
+	return ctb.Spec.TrustBundle
+}
+
+func (b *gaClusterTrustBundleHandlers) GetName(ctb *certificatesv1.ClusterTrustBundle) string {
+	return ctb.Name
+}
+
+func (b *gaClusterTrustBundleHandlers) GetSignerName(ctb *certificatesv1.ClusterTrustBundle) string {
+	return ctb.Spec.SignerName
+}
+
+func (b *gaClusterTrustBundleHandlers) GetTrustBundle(ctb *certificatesv1.ClusterTrustBundle) string {
 	return ctb.Spec.TrustBundle
 }
 
@@ -108,7 +121,7 @@ type InformerManager[T clusterTrustBundle] struct {
 	cacheTTL           time.Duration
 }
 
-var _ Manager = (*InformerManager[certificatesv1beta1.ClusterTrustBundle])(nil)
+var _ Manager = (*InformerManager[certificatesv1.ClusterTrustBundle])(nil)
 
 func NewAlphaInformerManager(
 	ctx context.Context, informerFactory informers.SharedInformerFactory, cacheSize int, cacheTTL time.Duration,
@@ -128,6 +141,15 @@ func NewBetaInformerManager(
 	)
 }
 
+func NewGAInformerManager(
+	ctx context.Context, informerFactory informers.SharedInformerFactory, cacheSize int, cacheTTL time.Duration,
+) (Manager, error) {
+	bundlesInformer := informerFactory.Certificates().V1().ClusterTrustBundles()
+	return newInformerManager(
+		ctx, &gaClusterTrustBundleHandlers{}, bundlesInformer.Informer(), bundlesInformer.Lister(), cacheSize, cacheTTL,
+	)
+}
+
 // newInformerManager returns an initialized InformerManager.
 func newInformerManager[T clusterTrustBundle](ctx context.Context, handlers clusterTrustBundleHandlers[T], informer cache.SharedIndexInformer, lister clusterTrustBundlesLister[T], cacheSize int, cacheTTL time.Duration) (Manager, error) {
 	// We need to call Informer() before calling start on the shared informer
@@ -143,7 +165,7 @@ func newInformerManager[T clusterTrustBundle](ctx context.Context, handlers clus
 	logger := klog.FromContext(ctx)
 	// Have the informer bust cache entries when it sees updates that could
 	// apply to them.
-	_, err := m.ctbInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, err := m.ctbInformer.AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			ctb, ok := obj.(*T)
 			if !ok {
@@ -175,7 +197,7 @@ func newInformerManager[T clusterTrustBundle](ctx context.Context, handlers clus
 			logger.Info("Dropping cache for ClusterTrustBundle", "signerName", m.ctbHandlers.GetSignerName(ctb))
 			m.dropCacheFor(ctb)
 		},
-	})
+	}, cache.HandlerOptions{Logger: &logger})
 	if err != nil {
 		return nil, fmt.Errorf("while registering event handler on informer: %w", err)
 	}
@@ -184,13 +206,14 @@ func newInformerManager[T clusterTrustBundle](ctx context.Context, handlers clus
 }
 
 func (m *InformerManager[T]) dropCacheFor(ctb *T) {
+	ctbName := m.ctbHandlers.GetName(ctb)
 	if ctbSignerName := m.ctbHandlers.GetSignerName(ctb); ctbSignerName != "" {
 		m.normalizationCache.RemoveAll(func(key any) bool {
-			return key.(cacheKeyType).signerName == ctbSignerName
+			return key.(cacheKeyType).signerName == ctbSignerName || key.(cacheKeyType).ctbName == ctbName
 		})
 	} else {
 		m.normalizationCache.RemoveAll(func(key any) bool {
-			return key.(cacheKeyType).ctbName == m.ctbHandlers.GetName(ctb)
+			return key.(cacheKeyType).ctbName == ctbName
 		})
 	}
 }
@@ -393,6 +416,7 @@ func (m *LazyInformerManager) ensureManagerSet(ctx context.Context) error {
 	managerSchema := map[schema.GroupVersion]managerConstructor{
 		certificatesv1alpha1.SchemeGroupVersion: NewAlphaInformerManager,
 		certificatesv1beta1.SchemeGroupVersion:  NewBetaInformerManager,
+		certificatesv1.SchemeGroupVersion:       NewGAInformerManager,
 	}
 
 	kubeInformers := informers.NewSharedInformerFactoryWithOptions(m.client, 0)
@@ -400,7 +424,11 @@ func (m *LazyInformerManager) ensureManagerSet(ctx context.Context) error {
 	var clusterTrustBundleManager Manager
 	var foundGV string
 	discoveryClient := discovery.ToDiscoveryInterfaceWithContext(m.client.Discovery())
-	for _, gv := range []schema.GroupVersion{certificatesv1beta1.SchemeGroupVersion, certificatesv1alpha1.SchemeGroupVersion} {
+	for _, gv := range []schema.GroupVersion{
+		certificatesv1.SchemeGroupVersion,
+		certificatesv1beta1.SchemeGroupVersion,
+		certificatesv1alpha1.SchemeGroupVersion,
+	} {
 		ctbAPIAvailable, err := clusterTrustBundlesAvailable(ctx, discoveryClient, gv)
 		if err != nil {
 			return fmt.Errorf("failed to determine which informer manager to choose: %w", err)
@@ -425,7 +453,7 @@ func (m *LazyInformerManager) ensureManagerSet(ctx context.Context) error {
 	}
 
 	m.manager = clusterTrustBundleManager
-	kubeInformers.Start(m.contextWithLogger.Done())
+	kubeInformers.StartWithContext(m.contextWithLogger)
 	m.logger.Info("Started ClusterTrustBundle informer", "apiGroup", foundGV)
 
 	// a cache fetch will likely follow right after, wait for the freshly started
@@ -434,7 +462,7 @@ func (m *LazyInformerManager) ensureManagerSet(ctx context.Context) error {
 	timeoutContext, cancel := context.WithTimeout(m.contextWithLogger, 10*time.Second)
 	defer cancel()
 	m.logger.Info("Waiting for ClusterTrustBundle informer to sync")
-	for _, ok := range kubeInformers.WaitForCacheSync(timeoutContext.Done()) {
+	for _, ok := range kubeInformers.WaitForCacheSyncWithContext(timeoutContext).Synced {
 		synced = synced && ok
 	}
 	if synced {

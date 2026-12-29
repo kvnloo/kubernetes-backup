@@ -37,11 +37,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	listersv1 "k8s.io/client-go/listers/core/v1"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	configv1 "k8s.io/kube-scheduler/config/v1"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	configtesting "k8s.io/kubernetes/pkg/scheduler/apis/config/testing"
@@ -57,12 +60,9 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// imported from testutils
-var (
-	initRegistryAndConfig = func(t *testing.T, plugins ...fwk.Plugin) (frameworkruntime.Registry, schedulerconfig.KubeSchedulerProfile) {
-		return schedulerutils.InitRegistryAndConfig(t, newPlugin, plugins...)
-	}
-)
+func initRegistryAndConfig(t *testing.T, plugins ...fwk.Plugin) (frameworkruntime.Registry, schedulerconfig.KubeSchedulerProfile) {
+	return schedulerutils.InitRegistryAndConfig(t, newPlugin, plugins...)
+}
 
 // newPlugin returns a plugin factory with specified Plugin.
 func newPlugin(plugin fwk.Plugin) frameworkruntime.PluginFactory {
@@ -167,11 +167,25 @@ type PostFilterPlugin struct {
 }
 
 type ReservePlugin struct {
+	mutex                 sync.Mutex
 	name                  string
 	numReserveCalled      int
 	failReserve           bool
 	numUnreserveCalled    int
 	pluginInvokeEventChan chan pluginInvokeEvent
+}
+
+func (rp *ReservePlugin) deepCopy() *ReservePlugin {
+	rp.mutex.Lock()
+	defer rp.mutex.Unlock()
+
+	return &ReservePlugin{
+		name:                  rp.name,
+		numReserveCalled:      rp.numReserveCalled,
+		failReserve:           rp.failReserve,
+		numUnreserveCalled:    rp.numUnreserveCalled,
+		pluginInvokeEventChan: rp.pluginInvokeEventChan,
+	}
 }
 
 type PreScorePlugin struct {
@@ -454,8 +468,12 @@ func (rp *ReservePlugin) Name() string {
 // Reserve is a test function that increments an intenral counter and returns
 // an error or nil, depending on the value of "failReserve".
 func (rp *ReservePlugin) Reserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
+	rp.mutex.Lock()
 	rp.numReserveCalled++
-	if rp.failReserve {
+	failReserve := rp.failReserve
+	rp.mutex.Unlock()
+
+	if failReserve {
 		return fwk.NewStatus(fwk.Error, fmt.Sprintf("injecting failure for pod %v", pod.Name))
 	}
 	return nil
@@ -465,11 +483,16 @@ func (rp *ReservePlugin) Reserve(ctx context.Context, state fwk.CycleState, pod 
 // an event to a channel. While Unreserve implementations should normally be
 // idempotent, we relax that requirement here for testing purposes.
 func (rp *ReservePlugin) Unreserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) {
+	rp.mutex.Lock()
 	rp.numUnreserveCalled++
-	if rp.pluginInvokeEventChan != nil {
+	numUnreserveCalled := rp.numUnreserveCalled
+	pluginInvokeEventChan := rp.pluginInvokeEventChan
+	rp.mutex.Unlock()
+
+	if pluginInvokeEventChan != nil {
 		select {
 		case <-ctx.Done():
-		case rp.pluginInvokeEventChan <- pluginInvokeEvent{pluginName: rp.Name(), val: rp.numUnreserveCalled}:
+		case pluginInvokeEventChan <- pluginInvokeEvent{pluginName: rp.Name(), val: numUnreserveCalled}:
 		}
 	}
 }
@@ -717,7 +740,7 @@ func (pl *PreEnqueueGateAfterPreBindPlugin) PreEnqueue(ctx context.Context, p *v
 
 // TestPreFilterPlugin tests invocation of prefilter plugins.
 func TestPreFilterPlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "prefilter-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "prefilter-plugin")
 
 	tests := []struct {
 		name                 string
@@ -754,46 +777,53 @@ func TestPreFilterPlugin(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register only a pre-filter plugin.
-			preFilterPlugin := &PreFilterPlugin{}
-			registry, prof := initRegistryAndConfig(t, preFilterPlugin)
-
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
-
-			preFilterPlugin.failPreFilter = test.fail
-			preFilterPlugin.rejectPreFilter = test.reject
-			preFilterPlugin.preFilterResultNodes = test.preFilterResultNodes
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
-			}
-
-			if test.reject {
-				if err = testutils.WaitForPodUnschedulable(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Didn't expect the pod to be scheduled. error: %v", err)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 				}
-			} else if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Expected a scheduling error, but got: %v", err)
-				}
-			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Expected the pod to be scheduled. error: %v", err)
-				}
-			}
 
-			if preFilterPlugin.numPreFilterCalled.Load() == 0 {
-				t.Errorf("Expected the prefilter plugin to be called.")
-			}
-		})
+				// Create a plugin registry for testing. Register only a pre-filter plugin.
+				preFilterPlugin := &PreFilterPlugin{}
+				registry, prof := initRegistryAndConfig(t, preFilterPlugin)
+
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
+
+				preFilterPlugin.failPreFilter = test.fail
+				preFilterPlugin.rejectPreFilter = test.reject
+				preFilterPlugin.preFilterResultNodes = test.preFilterResultNodes
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
+				}
+
+				if test.reject {
+					if err = schedulerutils.WaitForPodUnschedulable(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Didn't expect the pod to be scheduled. error: %v", err)
+					}
+				} else if test.fail {
+					if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Expected a scheduling error, but got: %v", err)
+					}
+				} else {
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Expected the pod to be scheduled. error: %v", err)
+					}
+				}
+
+				if preFilterPlugin.numPreFilterCalled.Load() == 0 {
+					t.Errorf("Expected the prefilter plugin to be called.")
+				}
+			})
+		}
 	}
 }
 
@@ -839,8 +869,8 @@ func TestQueueSortPlugin(t *testing.T) {
 			for i, name := range tt.podNames {
 				// Create a pod with different priority.
 				priority := int32(i + 1)
-				pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-					testutils.InitPausePod(&testutils.PausePodConfig{Name: name, Namespace: testCtx.NS.Name, Priority: &priority}))
+				pod, err := testutils.CreatePausePod(testCtx.Client(),
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: name, Namespace: testCtx.Namespace(), Priority: &priority}))
 				if err != nil {
 					t.Fatalf("Error while creating %v: %v", name, err)
 				}
@@ -848,7 +878,7 @@ func TestQueueSortPlugin(t *testing.T) {
 			}
 
 			// Wait for all Pods to be in the scheduling queue.
-			err := wait.PollUntilContextTimeout(testCtx.Ctx, time.Millisecond*200, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+			err := wait.PollUntilContextTimeout(testCtx, time.Millisecond*200, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
 				pendingPods, _ := testCtx.Scheduler.SchedulingQueue.PendingPods()
 				if len(pendingPods) == len(pods) {
 					t.Logf("All Pods are in the pending queue.")
@@ -863,7 +893,7 @@ func TestQueueSortPlugin(t *testing.T) {
 
 			actualOrder := make([]string, len(tt.expectedOrder))
 			for i := 0; i < len(tt.expectedOrder); i++ {
-				entity := testutils.NextEntityOrDie(t, testCtx)
+				entity := schedulerutils.NextEntityOrDie(t, testCtx)
 				actualOrder[i] = entity.GetName()
 				t.Logf("Popped entity (Pod) %q", entity.GetName())
 			}
@@ -1026,14 +1056,14 @@ func TestPostFilterPlugin(t *testing.T) {
 			defer teardown()
 
 			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet, testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
+			pod, err := testutils.CreatePausePod(testCtx.Client(), testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating a test pod: %v", err)
 			}
 
 			if tt.rejectFilter {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 10*time.Second, false,
-					testutils.PodUnschedulable(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
+				if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 10*time.Second, false,
+					schedulerutils.PodUnschedulable(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
 					t.Errorf("Didn't expect the pod to be scheduled.")
 				}
 
@@ -1044,7 +1074,7 @@ func TestPostFilterPlugin(t *testing.T) {
 					t.Errorf("Expected the score plugin to be called at least %v times, but got %v.", tt.expectScoreNumCalled, numScoreCalled)
 				}
 			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
 					t.Errorf("Expected the pod to be scheduled. error: %v", err)
 				}
 				if numFilterCalled := filterPlugin.deepCopy().numFilterCalled; numFilterCalled != tt.expectFilterNumCalled {
@@ -1065,7 +1095,7 @@ func TestPostFilterPlugin(t *testing.T) {
 
 // TestScorePlugin tests invocation of score plugins.
 func TestScorePlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "score-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "score-plugin")
 
 	tests := []struct {
 		name string
@@ -1081,83 +1111,99 @@ func TestScorePlugin(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register only a score plugin.
-			scorePlugin := &ScorePlugin{}
-			registry, prof := initRegistryAndConfig(t, scorePlugin)
-
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 10, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
-
-			scorePlugin.failScore = test.fail
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Fatalf("Error while creating a test pod: %v", err)
-			}
-
-			if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Expected a scheduling error, but got: %v", err)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 				}
-			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Expected the pod to be scheduled. error: %v", err)
+
+				// Create a plugin registry for testing. Register only a score plugin.
+				scorePlugin := &ScorePlugin{}
+				registry, prof := initRegistryAndConfig(t, scorePlugin)
+
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 10, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
+
+				scorePlugin.failScore = test.fail
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
+				}
+
+				if test.fail {
+					if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Expected a scheduling error, but got: %v", err)
+					}
 				} else {
-					p, err := testutils.GetPod(testCtx.ClientSet, pod.Name, pod.Namespace)
-					if err != nil {
-						t.Errorf("Failed to retrieve the pod. error: %v", err)
-					} else if p.Spec.NodeName != scorePlugin.highScoreNode {
-						t.Errorf("Expected the pod to be scheduled on node %q, got %q", scorePlugin.highScoreNode, p.Spec.NodeName)
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Expected the pod to be scheduled. error: %v", err)
+					} else {
+						p, err := schedulerutils.GetPod(testCtx, testCtx.Client(), pod.Name, pod.Namespace)
+						if err != nil {
+							t.Errorf("Failed to retrieve the pod. error: %v", err)
+						} else if p.Spec.NodeName != scorePlugin.highScoreNode {
+							t.Errorf("Expected the pod to be scheduled on node %q, got %q", scorePlugin.highScoreNode, p.Spec.NodeName)
+						}
 					}
 				}
-			}
 
-			if numScoreCalled := scorePlugin.deepCopy().numScoreCalled; numScoreCalled == 0 {
-				t.Errorf("Expected the score plugin to be called.")
-			}
-		})
+				if numScoreCalled := scorePlugin.deepCopy().numScoreCalled; numScoreCalled == 0 {
+					t.Errorf("Expected the score plugin to be called.")
+				}
+			})
+		}
 	}
 }
 
 // TestNormalizeScorePlugin tests invocation of normalize score plugins.
 func TestNormalizeScorePlugin(t *testing.T) {
-	// Create a plugin registry for testing. Register only a normalize score plugin.
-	scoreWithNormalizePlugin := &ScoreWithNormalizePlugin{}
-	registry, prof := initRegistryAndConfig(t, scoreWithNormalizePlugin)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Schedule as PodGroup: %v", scheduleAsPodGroup), func(t *testing.T) {
+			if scheduleAsPodGroup {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+			}
 
-	testCtx, _ := schedulerutils.InitTestSchedulerForFrameworkTest(t, testutils.InitTestAPIServer(t, "score-plugin", nil), 10, true,
-		scheduler.WithProfiles(prof),
-		scheduler.WithFrameworkOutOfTreeRegistry(registry))
+			// Create a plugin registry for testing. Register only a normalize score plugin.
+			scoreWithNormalizePlugin := &ScoreWithNormalizePlugin{}
+			registry, prof := initRegistryAndConfig(t, scoreWithNormalizePlugin)
 
-	// Create a best effort pod.
-	pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-		testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-	if err != nil {
-		t.Fatalf("Error while creating a test pod: %v", err)
-	}
+			testCtx, _ := schedulerutils.InitTestSchedulerForFrameworkTest(t, testutils.InitTestAPIServer(t, "score-plugin", nil), 10, true,
+				scheduler.WithProfiles(prof),
+				scheduler.WithFrameworkOutOfTreeRegistry(registry))
 
-	if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-		t.Errorf("Expected the pod to be scheduled. error: %v", err)
-	}
+			// Create a best effort pod.
+			pod, err := schedulerutils.CreatePausePod(testCtx,
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+			if err != nil {
+				t.Fatalf("Error while creating a test pod: %v", err)
+			}
 
-	p := scoreWithNormalizePlugin.deepCopy()
-	if p.numScoreCalled == 0 {
-		t.Errorf("Expected the score plugin to be called.")
-	}
-	if p.numNormalizeScoreCalled == 0 {
-		t.Error("Expected the normalize score plugin to be called")
+			if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+				t.Errorf("Expected the pod to be scheduled. error: %v", err)
+			}
+
+			p := scoreWithNormalizePlugin.deepCopy()
+			if p.numScoreCalled == 0 {
+				t.Errorf("Expected the score plugin to be called.")
+			}
+			if p.numNormalizeScoreCalled == 0 {
+				t.Error("Expected the normalize score plugin to be called")
+			}
+		})
 	}
 }
 
 // TestReservePlugin tests invocation of reserve plugins.
 func TestReservePluginReserve(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "reserve-plugin-reserve", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "reserve-plugin-reserve")
 
 	tests := []struct {
 		name string
@@ -1173,55 +1219,63 @@ func TestReservePluginReserve(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register only a reserve plugin.
-			reservePlugin := &ReservePlugin{}
-			registry, prof := initRegistryAndConfig(t, reservePlugin)
-
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
-
-			reservePlugin.failReserve = test.fail
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
-			}
-
-			if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Didn't expect the pod to be scheduled. error: %v", err)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 				}
-			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Expected the pod to be scheduled. error: %v", err)
-				}
-			}
 
-			if reservePlugin.numReserveCalled == 0 {
-				t.Errorf("Expected the reserve plugin to be called.")
-			}
-		})
+				// Create a plugin registry for testing. Register only a reserve plugin.
+				reservePlugin := &ReservePlugin{}
+				registry, prof := initRegistryAndConfig(t, reservePlugin)
+
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
+
+				reservePlugin.failReserve = test.fail
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
+				}
+
+				if test.fail {
+					if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Didn't expect the pod to be scheduled. error: %v", err)
+					}
+				} else {
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Expected the pod to be scheduled. error: %v", err)
+					}
+				}
+
+				if reservePlugin.deepCopy().numReserveCalled == 0 {
+					t.Errorf("Expected the reserve plugin to be called.")
+				}
+			})
+		}
 	}
 }
 
 // TestPrebindPlugin tests invocation of prebind plugins.
 func TestPrebindPlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "prebind-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "prebind-plugin")
 
 	nodesNum := 2
 
 	tests := []struct {
-		name             string
-		fail             bool
-		reject           bool
-		succeedOnRetry   bool
-		unschedulablePod *v1.Pod
+		name                   string
+		fail                   bool
+		reject                 bool
+		succeedOnRetry         bool
+		unschedulablePod       *v1.Pod
+		skipScheduleAsPodGroup bool
 	}{
 		{
 			name:   "disable fail and reject flags",
@@ -1232,16 +1286,25 @@ func TestPrebindPlugin(t *testing.T) {
 			name:   "enable fail and disable reject flags",
 			fail:   true,
 			reject: false,
+			// TODO(#144542): If PodGroup scheduling succeeds, Pods that keep failing PreBind are retried immediately without ever backing off.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:   "disable fail and enable reject flags",
 			fail:   false,
 			reject: true,
+			// TODO(#144542): If PodGroup scheduling succeeds, Pods that keep failing PreBind are retried immediately without ever backing off.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:   "enable fail and reject flags",
 			fail:   true,
 			reject: true,
+			// TODO(#144542): If PodGroup scheduling succeeds, Pods that keep failing PreBind are retried immediately without ever backing off.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:           "fail on 1st try but succeed on retry",
@@ -1252,102 +1315,115 @@ func TestPrebindPlugin(t *testing.T) {
 		{
 			name:             "failure on preBind moves unschedulable pods",
 			fail:             true,
-			unschedulablePod: st.MakePod().Name("unschedulable-pod").Namespace(testContext.NS.Name).Container(imageutils.GetPauseImageName()).Obj(),
+			unschedulablePod: st.MakePod().Name("unschedulable-pod").Namespace(testContext.Namespace()).Container(imageutils.GetPauseImageName()).Obj(),
+			// TODO(#144542): If PodGroup scheduling succeeds, Pods that keep failing PreBind are retried immediately without ever backing off.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register a prebind and a filter plugin.
-			preBindPlugin := &PreBindPlugin{podUIDs: make(map[types.UID]struct{})}
-			filterPlugin := &FilterPlugin{}
-			registry := frameworkruntime.Registry{
-				preBindPluginName: newPlugin(preBindPlugin),
-				filterPluginName:  newPlugin(filterPlugin),
+	// Test scheduling scenarios treating the pod as individual or part of a pod group if applicable.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			if scheduleAsPodGroup && test.skipScheduleAsPodGroup {
+				continue
 			}
-
-			// Setup initial prebind and filter plugin in different profiles.
-			// The second profile ensures the embedded filter plugin is exclusively called, and hence
-			// we can use its internal `numFilterCalled` to perform some precise checking logic.
-			cfg := configtesting.V1ToInternalWithDefaults(t, configv1.KubeSchedulerConfiguration{
-				Profiles: []configv1.KubeSchedulerProfile{
-					{
-						SchedulerName: ptr.To(v1.DefaultSchedulerName),
-						Plugins: &configv1.Plugins{
-							PreBind: configv1.PluginSet{
-								Enabled: []configv1.Plugin{
-									{Name: preBindPluginName},
-								},
-							},
-						},
-					},
-					{
-						SchedulerName: ptr.To("2nd-scheduler"),
-						Plugins: &configv1.Plugins{
-							Filter: configv1.PluginSet{
-								Enabled: []configv1.Plugin{
-									{Name: filterPluginName},
-								},
-							},
-						},
-					},
-				},
-			})
-
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, nodesNum, true,
-				scheduler.WithProfiles(cfg.Profiles...),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
-
-			if p := test.unschedulablePod; p != nil {
-				p.Spec.SchedulerName = "2nd-scheduler"
-				filterPlugin.rejectFilter = true
-				if _, err := testutils.CreatePausePod(testCtx.ClientSet, p); err != nil {
-					t.Fatalf("Error while creating an unschedulable pod: %v", err)
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 				}
-			}
 
-			preBindPlugin.set(test.fail, test.reject, test.succeedOnRetry)
+				// Create a plugin registry for testing. Register a prebind and a filter plugin.
+				preBindPlugin := &PreBindPlugin{podUIDs: make(map[types.UID]struct{})}
+				filterPlugin := &FilterPlugin{}
+				registry := frameworkruntime.Registry{
+					preBindPluginName: newPlugin(preBindPlugin),
+					filterPluginName:  newPlugin(filterPlugin),
+				}
 
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
-			}
+				// Setup initial prebind and filter plugin in different profiles.
+				// The second profile ensures the embedded filter plugin is exclusively called, and hence
+				// we can use its internal `numFilterCalled` to perform some precise checking logic.
+				cfg := configtesting.V1ToInternalWithDefaults(t, configv1.KubeSchedulerConfiguration{
+					Profiles: []configv1.KubeSchedulerProfile{
+						{
+							SchedulerName: new(v1.DefaultSchedulerName),
+							Plugins: &configv1.Plugins{
+								PreBind: configv1.PluginSet{
+									Enabled: []configv1.Plugin{
+										{Name: preBindPluginName},
+									},
+								},
+							},
+						},
+						{
+							SchedulerName: new("2nd-scheduler"),
+							Plugins: &configv1.Plugins{
+								Filter: configv1.PluginSet{
+									Enabled: []configv1.Plugin{
+										{Name: filterPluginName},
+									},
+								},
+							},
+						},
+					},
+				})
 
-			if test.fail {
-				if test.succeedOnRetry {
-					if err = testutils.WaitForPodToScheduleWithTimeout(testCtx.Ctx, testCtx.ClientSet, pod, 10*time.Second); err != nil {
-						t.Errorf("Expected the pod to be schedulable on retry, but got an error: %v", err)
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, nodesNum, true,
+					scheduler.WithProfiles(cfg.Profiles...),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
+
+				if p := test.unschedulablePod; p != nil {
+					p.Spec.SchedulerName = "2nd-scheduler"
+					filterPlugin.rejectFilter = true
+					if _, err := testutils.CreatePausePod(testCtx.Client(), p); err != nil {
+						t.Fatalf("Error while creating an unschedulable pod: %v", err)
 					}
-				} else if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Expected a scheduling error, but didn't get it. error: %v", err)
 				}
-			} else if test.reject {
-				if err = testutils.WaitForPodUnschedulable(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Expected the pod to be unschedulable")
-				}
-			} else if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-				t.Errorf("Expected the pod to be scheduled. error: %v", err)
-			}
 
-			p := preBindPlugin.deepCopy()
-			if p.numPreBindCalled == 0 {
-				t.Errorf("Expected the prebind plugin to be called.")
-			}
+				preBindPlugin.set(test.fail, test.reject, test.succeedOnRetry)
 
-			if test.unschedulablePod != nil {
-				if err := wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 15*time.Second, false, func(ctx context.Context) (bool, error) {
-					// 2 means the unschedulable pod is expected to be retried at least twice.
-					// (one initial attempt plus the one moved by the preBind pod)
-					return filterPlugin.deepCopy().numFilterCalled >= 2*nodesNum, nil
-				}); err != nil {
-					t.Errorf("Timed out waiting for the unschedulable Pod to be retried at least twice.")
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
 				}
-			}
-		})
+
+				if test.fail {
+					if test.succeedOnRetry {
+						if err = schedulerutils.WaitForPodToScheduleWithTimeout(testCtx, testCtx.Client(), pod, 10*time.Second); err != nil {
+							t.Errorf("Expected the pod to be schedulable on retry, but got an error: %v", err)
+						}
+					} else if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Expected a scheduling error, but didn't get it. error: %v", err)
+					}
+				} else if test.reject {
+					if err = schedulerutils.WaitForPodUnschedulable(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Expected the pod to be unschedulable")
+					}
+				} else if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+					t.Errorf("Expected the pod to be scheduled. error: %v", err)
+				}
+
+				p := preBindPlugin.deepCopy()
+				if p.numPreBindCalled == 0 {
+					t.Errorf("Expected the prebind plugin to be called.")
+				}
+
+				if test.unschedulablePod != nil {
+					if err := wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 15*time.Second, false, func(ctx context.Context) (bool, error) {
+						// 2 means the unschedulable pod is expected to be retried at least twice.
+						// (one initial attempt plus the one moved by the preBind pod)
+						return filterPlugin.deepCopy().numFilterCalled >= 2*nodesNum, nil
+					}); err != nil {
+						t.Errorf("Timed out waiting for the unschedulable Pod to be retried at least twice.")
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -1457,44 +1533,46 @@ func TestUnReserveReservePlugins(t *testing.T) {
 
 			// Create a best effort pod.
 			podName := "test-pod"
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.NS.Name}))
+			pod, err := testutils.CreatePausePod(testCtx.Client(),
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating a test pod: %v", err)
 			}
 
 			if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
+				if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+					schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
 					t.Errorf("Expected a reasons other than Unschedulable, but got: %v", err)
 				}
 
 				for i, pl := range test.plugins {
+					p := pl.deepCopy()
 					if i <= test.failPluginIdx {
-						if pl.numReserveCalled != 1 {
-							t.Errorf("Reserve Plugins %s numReserveCalled = %d, want 1.", pl.name, pl.numReserveCalled)
+						if p.numReserveCalled != 1 {
+							t.Errorf("Reserve Plugins %s numReserveCalled = %d, want 1.", p.name, p.numReserveCalled)
 						}
 					} else {
-						if pl.numReserveCalled != 0 {
-							t.Errorf("Reserve Plugins %s numReserveCalled = %d, want 0.", pl.name, pl.numReserveCalled)
+						if p.numReserveCalled != 0 {
+							t.Errorf("Reserve Plugins %s numReserveCalled = %d, want 0.", p.name, p.numReserveCalled)
 						}
 					}
 
-					if pl.numUnreserveCalled != 1 {
-						t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", pl.name, pl.numUnreserveCalled)
+					if p.numUnreserveCalled != 1 {
+						t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", p.name, p.numUnreserveCalled)
 					}
 				}
 			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
 					t.Errorf("Expected the pod to be scheduled. error: %v", err)
 				}
 
 				for _, pl := range test.plugins {
-					if pl.numReserveCalled != 1 {
-						t.Errorf("Reserve Plugin %s numReserveCalled = %d, want 1.", pl.name, pl.numReserveCalled)
+					p := pl.deepCopy()
+					if p.numReserveCalled != 1 {
+						t.Errorf("Reserve Plugin %s numReserveCalled = %d, want 1.", p.name, p.numReserveCalled)
 					}
-					if pl.numUnreserveCalled != 0 {
-						t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", pl.name, pl.numUnreserveCalled)
+					if p.numUnreserveCalled != 0 {
+						t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", p.name, p.numUnreserveCalled)
 					}
 				}
 			}
@@ -1503,6 +1581,8 @@ func TestUnReserveReservePlugins(t *testing.T) {
 }
 
 // TestUnReservePermitPlugins tests unreserve of Permit plugins.
+// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected by per-pod Permit plugins are still requeued immediately.
+// To check whether to enable this case for PodGroups after revisiting the behavior.
 func TestUnReservePermitPlugins(t *testing.T) {
 	testContext := testutils.InitTestAPIServer(t, "unreserve-reserve-plugin", nil)
 
@@ -1551,33 +1631,35 @@ func TestUnReservePermitPlugins(t *testing.T) {
 
 			// Create a best effort pod.
 			podName := "test-pod"
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.NS.Name}))
+			pod, err := testutils.CreatePausePod(testCtx.Client(),
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating a test pod: %v", err)
 			}
 
 			if test.reject {
-				if err = testutils.WaitForPodUnschedulable(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodUnschedulable(testCtx, testCtx.Client(), pod); err != nil {
 					t.Errorf("Didn't expect the pod to be scheduled. error: %v", err)
 				}
 
 				// Verify the Reserve Plugins
-				if reservePlugin.numUnreserveCalled != 1 {
-					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", reservePlugin.name, reservePlugin.numUnreserveCalled)
+				p := reservePlugin.deepCopy()
+				if p.numUnreserveCalled != 1 {
+					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", p.name, p.numUnreserveCalled)
 				}
 			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
 					t.Errorf("Expected the pod to be scheduled. error: %v", err)
 				}
 
 				// Verify the Reserve Plugins
-				if reservePlugin.numUnreserveCalled != 0 {
-					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", reservePlugin.name, reservePlugin.numUnreserveCalled)
+				p := reservePlugin.deepCopy()
+				if p.numUnreserveCalled != 0 {
+					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", p.name, p.numUnreserveCalled)
 				}
 			}
 
-			if test.plugin.numPermitCalled != 1 {
+			if test.plugin.deepCopy().numPermitCalled != 1 {
 				t.Errorf("Expected the Permit plugin to be called.")
 			}
 		})
@@ -1585,6 +1667,8 @@ func TestUnReservePermitPlugins(t *testing.T) {
 }
 
 // TestUnReservePreBindPlugins tests unreserve of Prebind plugins.
+// TODO(#144542): If PodGroup scheduling succeeds, Pods that keep failing PreBind are retried immediately without ever backing off.
+// To check whether to enable this case for PodGroups after revisiting the behavior.
 func TestUnReservePreBindPlugins(t *testing.T) {
 	testContext := testutils.InitTestAPIServer(t, "unreserve-prebind-plugin", nil)
 
@@ -1624,29 +1708,31 @@ func TestUnReservePreBindPlugins(t *testing.T) {
 
 			// Create a pause pod.
 			podName := "test-pod"
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.NS.Name}))
+			pod, err := testutils.CreatePausePod(testCtx.Client(),
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating a test pod: %v", err)
 			}
 
 			if test.wantReject {
-				if err = testutils.WaitForPodUnschedulable(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodUnschedulable(testCtx, testCtx.Client(), pod); err != nil {
 					t.Errorf("Expected a reasons other than Unschedulable, but got: %v", err)
 				}
 
 				// Verify the Reserve Plugins
-				if reservePlugin.numUnreserveCalled != 1 {
-					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", reservePlugin.name, reservePlugin.numUnreserveCalled)
+				p := reservePlugin.deepCopy()
+				if p.numUnreserveCalled != 1 {
+					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", p.name, p.numUnreserveCalled)
 				}
 			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
 					t.Errorf("Expected the pod to be scheduled. error: %v", err)
 				}
 
 				// Verify the Reserve Plugins
-				if reservePlugin.numUnreserveCalled != 0 {
-					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", reservePlugin.name, reservePlugin.numUnreserveCalled)
+				p := reservePlugin.deepCopy()
+				if p.numUnreserveCalled != 0 {
+					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", p.name, p.numUnreserveCalled)
 				}
 			}
 
@@ -1686,7 +1772,7 @@ func TestUnReserveBindPlugins(t *testing.T) {
 			}
 			registry, profile := initRegistryAndConfig(t, []fwk.Plugin{test.plugin, reservePlugin}...)
 
-			test.plugin.client = testContext.ClientSet
+			test.plugin.client = testContext.Client()
 
 			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
 				scheduler.WithProfiles(profile),
@@ -1695,30 +1781,32 @@ func TestUnReserveBindPlugins(t *testing.T) {
 
 			// Create a pause pod.
 			podName := "test-pod"
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.NS.Name}))
+			pod, err := testutils.CreatePausePod(testCtx.Client(),
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating a test pod: %v", err)
 			}
 
 			if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
+				if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+					schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
 					t.Errorf("Expected a reasons other than Unschedulable, but got: %v", err)
 				}
 
 				// Verify the Reserve Plugins
-				if reservePlugin.numUnreserveCalled != 1 {
-					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", reservePlugin.name, reservePlugin.numUnreserveCalled)
+				p := reservePlugin.deepCopy()
+				if p.numUnreserveCalled != 1 {
+					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 1.", p.name, p.numUnreserveCalled)
 				}
 			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
 					t.Errorf("Expected the pod to be scheduled. error: %v", err)
 				}
 
 				// Verify the Reserve Plugins
-				if reservePlugin.numUnreserveCalled != 0 {
-					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", reservePlugin.name, reservePlugin.numUnreserveCalled)
+				p := reservePlugin.deepCopy()
+				if p.numUnreserveCalled != 0 {
+					t.Errorf("Reserve Plugin %s numUnreserveCalled = %d, want 0.", p.name, p.numUnreserveCalled)
 				}
 			}
 
@@ -1796,8 +1884,8 @@ func TestBindPlugin(t *testing.T) {
 	var pluginInvokeEventChan chan pluginInvokeEvent
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			bindPlugin1 := &BindPlugin{name: bindPlugin1Name, client: testContext.ClientSet}
-			bindPlugin2 := &BindPlugin{name: bindPlugin2Name, client: testContext.ClientSet}
+			bindPlugin1 := &BindPlugin{name: bindPlugin1Name, client: testContext.Client()}
+			bindPlugin2 := &BindPlugin{name: bindPlugin2Name, client: testContext.Client()}
 			reservePlugin := &ReservePlugin{name: reservePluginName}
 			postBindPlugin := &PostBindPlugin{name: postBindPluginName}
 
@@ -1852,18 +1940,18 @@ func TestBindPlugin(t *testing.T) {
 			postBindPlugin.pluginInvokeEventChan = pluginInvokeEventChan
 
 			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
+			pod, err := testutils.CreatePausePod(testCtx.Client(),
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating a test pod: %v", err)
 			}
 
 			if test.expectBoundByScheduler || test.expectBoundByPlugin {
 				// bind plugins skipped to bind the pod
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
 					t.Fatalf("Expected the pod to be scheduled. error: %v", err)
 				}
-				pod, err = testCtx.ClientSet.CoreV1().Pods(pod.Namespace).Get(testCtx.Ctx, pod.Name, metav1.GetOptions{})
+				pod, err = testCtx.Client().CoreV1().Pods(pod.Namespace).Get(testCtx, pod.Name, metav1.GetOptions{})
 				if err != nil {
 					t.Errorf("can't get pod: %v", err)
 				}
@@ -1888,19 +1976,19 @@ func TestBindPlugin(t *testing.T) {
 						t.Errorf("Expected %s not to be called, was called %d times.", p2.Name(), p2.numBindCalled)
 					}
 				}
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (done bool, err error) {
+				if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (done bool, err error) {
 					p := postBindPlugin.deepCopy()
 					return p.numPostBindCalled == 1, nil
 				}); err != nil {
 					t.Errorf("Expected the postbind plugin to be called once, was called %d times.", postBindPlugin.numPostBindCalled)
 				}
-				if reservePlugin.numUnreserveCalled != 0 {
-					t.Errorf("Expected unreserve to not be called, was called %d times.", reservePlugin.numUnreserveCalled)
+				if p := reservePlugin.deepCopy(); p.numUnreserveCalled != 0 {
+					t.Errorf("Expected unreserve to not be called, was called %d times.", p.numUnreserveCalled)
 				}
 			} else if test.expectBindFailed {
 				// bind plugin fails to bind the pod
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
+				if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+					schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
 					t.Errorf("Expected a scheduling error, but didn't get it. error: %v", err)
 				}
 				p := postBindPlugin.deepCopy()
@@ -1932,15 +2020,19 @@ func TestBindPlugin(t *testing.T) {
 
 // TestPostBindPlugin tests invocation of postbind plugins.
 func TestPostBindPlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "postbind-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "postbind-plugin")
 
 	tests := []struct {
-		name        string
-		preBindFail bool
+		name                   string
+		preBindFail            bool
+		skipScheduleAsPodGroup bool
 	}{
 		{
 			name:        "plugin preBind fail",
 			preBindFail: true,
+			// TODO(#144542): If PodGroup scheduling succeeds, Pods that keep failing PreBind are retried immediately without ever backing off.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:        "plugin preBind do not fail",
@@ -1948,65 +2040,76 @@ func TestPostBindPlugin(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register a prebind and a postbind plugin.
-			preBindPlugin := &PreBindPlugin{
-				failPreBind: test.preBindFail,
-				podUIDs:     make(map[types.UID]struct{}),
+	// Test scheduling scenarios treating the pod as individual or part of a pod group if applicable.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			if scheduleAsPodGroup && test.skipScheduleAsPodGroup {
+				continue
 			}
-			postBindPlugin := &PostBindPlugin{
-				name:                  postBindPluginName,
-				pluginInvokeEventChan: make(chan pluginInvokeEvent, 1),
-			}
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+				}
 
-			registry, prof := initRegistryAndConfig(t, preBindPlugin, postBindPlugin)
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
+				// Create a plugin registry for testing. Register a prebind and a postbind plugin.
+				preBindPlugin := &PreBindPlugin{
+					failPreBind: test.preBindFail,
+					podUIDs:     make(map[types.UID]struct{}),
+				}
+				postBindPlugin := &PostBindPlugin{
+					name:                  postBindPluginName,
+					pluginInvokeEventChan: make(chan pluginInvokeEvent, 1),
+				}
 
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
-			}
+				registry, prof := initRegistryAndConfig(t, preBindPlugin, postBindPlugin)
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
 
-			if test.preBindFail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Expected a scheduling error, but didn't get it. error: %v", err)
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
 				}
-				if postBindPlugin.numPostBindCalled > 0 {
-					t.Errorf("Didn't expect the postbind plugin to be called %d times.", postBindPlugin.numPostBindCalled)
+
+				if test.preBindFail {
+					if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Expected a scheduling error, but didn't get it. error: %v", err)
+					}
+					if postBindPlugin.numPostBindCalled > 0 {
+						t.Errorf("Didn't expect the postbind plugin to be called %d times.", postBindPlugin.numPostBindCalled)
+					}
+				} else {
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Expected the pod to be scheduled. error: %v", err)
+					}
+					select {
+					case <-postBindPlugin.pluginInvokeEventChan:
+					case <-time.After(time.Second * 15):
+						t.Errorf("pluginInvokeEventChan timed out")
+					}
+					if postBindPlugin.numPostBindCalled == 0 {
+						t.Errorf("Expected the postbind plugin to be called, was called %d times.", postBindPlugin.numPostBindCalled)
+					}
 				}
-			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Expected the pod to be scheduled. error: %v", err)
-				}
-				select {
-				case <-postBindPlugin.pluginInvokeEventChan:
-				case <-time.After(time.Second * 15):
-					t.Errorf("pluginInvokeEventChan timed out")
-				}
-				if postBindPlugin.numPostBindCalled == 0 {
-					t.Errorf("Expected the postbind plugin to be called, was called %d times.", postBindPlugin.numPostBindCalled)
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
 // TestPermitPlugin tests invocation of permit plugins.
 func TestPermitPlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "permit-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "permit-plugin")
 
 	tests := []struct {
-		name    string
-		fail    bool
-		reject  bool
-		timeout bool
+		name                   string
+		fail                   bool
+		reject                 bool
+		timeout                bool
+		skipScheduleAsPodGroup bool
 	}{
 		{
 			name:    "disable fail, reject and timeout flags",
@@ -2019,135 +2122,172 @@ func TestPermitPlugin(t *testing.T) {
 			fail:    true,
 			reject:  false,
 			timeout: false,
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods failed by per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:    "disable fail and timeout, enable reject flags",
 			fail:    false,
 			reject:  true,
 			timeout: false,
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected by per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:    "enable fail and reject, disable timeout flags",
 			fail:    true,
 			reject:  true,
 			timeout: false,
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods failed by per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:    "disable fail and reject, disable timeout flags",
 			fail:    false,
 			reject:  false,
 			timeout: true,
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected while waiting on per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:    "disable fail and reject, enable timeout flags",
 			fail:    false,
 			reject:  false,
 			timeout: true,
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected while waiting on per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-
-			// Create a plugin registry for testing. Register only a permit plugin.
-			perPlugin := &PermitPlugin{name: permitPluginName}
-			registry, prof := initRegistryAndConfig(t, perPlugin)
-
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
-
-			perPlugin.failPermit = test.fail
-			perPlugin.rejectPermit = test.reject
-			perPlugin.timeoutPermit = test.timeout
-			perPlugin.waitAndRejectPermit = false
-			perPlugin.waitAndAllowPermit = false
-
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group if applicable.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			if scheduleAsPodGroup && test.skipScheduleAsPodGroup {
+				continue
 			}
-			if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Expected a scheduling error, but didn't get it. error: %v", err)
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 				}
-			} else {
-				if test.reject || test.timeout {
-					if err = testutils.WaitForPodUnschedulable(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-						t.Errorf("Didn't expect the pod to be scheduled. error: %v", err)
+
+				// Create a plugin registry for testing. Register only a permit plugin.
+				perPlugin := &PermitPlugin{name: permitPluginName}
+				registry, prof := initRegistryAndConfig(t, perPlugin)
+
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
+
+				perPlugin.failPermit = test.fail
+				perPlugin.rejectPermit = test.reject
+				perPlugin.timeoutPermit = test.timeout
+				perPlugin.waitAndRejectPermit = false
+				perPlugin.waitAndAllowPermit = false
+
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
+				}
+				if test.fail {
+					if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Expected a scheduling error, but didn't get it. error: %v", err)
 					}
 				} else {
-					if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-						t.Errorf("Expected the pod to be scheduled. error: %v", err)
+					if test.reject || test.timeout {
+						if err = schedulerutils.WaitForPodUnschedulable(testCtx, testCtx.Client(), pod); err != nil {
+							t.Errorf("Didn't expect the pod to be scheduled. error: %v", err)
+						}
+					} else {
+						if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+							t.Errorf("Expected the pod to be scheduled. error: %v", err)
+						}
 					}
 				}
+
+				p := perPlugin.deepCopy()
+				if p.numPermitCalled == 0 {
+					t.Errorf("Expected the permit plugin to be called.")
+				}
+			})
+		}
+	}
+}
+
+// TestMultiplePermitPlugins tests multiple permit plugins returning wait for a same pod.
+func TestMultiplePermitPlugins(t *testing.T) {
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Schedule as PodGroup: %v", scheduleAsPodGroup), func(t *testing.T) {
+			if scheduleAsPodGroup {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 			}
 
-			p := perPlugin.deepCopy()
-			if p.numPermitCalled == 0 {
+			// Create a plugin registry for testing.
+			perPlugin1 := &PermitPlugin{name: "permit-plugin-1"}
+			perPlugin2 := &PermitPlugin{name: "permit-plugin-2"}
+			registry, prof := initRegistryAndConfig(t, perPlugin1, perPlugin2)
+
+			// Create the API server and the scheduler with the test plugin set.
+			testCtx, _ := schedulerutils.InitTestSchedulerForFrameworkTest(t, testutils.InitTestAPIServer(t, "multi-permit-plugin", nil), 2, true,
+				scheduler.WithProfiles(prof),
+				scheduler.WithFrameworkOutOfTreeRegistry(registry))
+
+			// Both permit plugins will return Wait for permitting
+			perPlugin1.timeoutPermit = true
+			perPlugin2.timeoutPermit = true
+
+			// Create a test pod.
+			podName := "test-pod"
+			pod, err := schedulerutils.CreatePausePod(testCtx,
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+			if err != nil {
+				t.Fatalf("Error while creating a test pod: %v", err)
+			}
+
+			var waitingPod fwk.WaitingPod
+			// Wait until the test pod is actually waiting.
+			if err := wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
+				waitingPod = perPlugin1.fh.GetWaitingPod(pod.UID)
+				return waitingPod != nil, nil
+			}); err != nil {
+				t.Fatalf("waiting for pod to wait: %v", err)
+			}
+
+			// Check the number of pending permits
+			if l := len(waitingPod.GetPendingPlugins()); l != 2 {
+				t.Errorf("Expected the number of pending plugins is 2, but got %d", l)
+			}
+
+			perPlugin1.allowAllPods()
+			// Check the number of pending permits
+			if l := len(waitingPod.GetPendingPlugins()); l != 1 {
+				t.Errorf("Expected the number of pending plugins is 1, but got %d", l)
+			}
+
+			perPlugin2.allowAllPods()
+			if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+				t.Errorf("Expected the pod to be scheduled. error: %v", err)
+			}
+
+			if perPlugin1.deepCopy().numPermitCalled == 0 || perPlugin2.deepCopy().numPermitCalled == 0 {
 				t.Errorf("Expected the permit plugin to be called.")
 			}
 		})
 	}
 }
 
-// TestMultiplePermitPlugins tests multiple permit plugins returning wait for a same pod.
-func TestMultiplePermitPlugins(t *testing.T) {
-	// Create a plugin registry for testing.
-	perPlugin1 := &PermitPlugin{name: "permit-plugin-1"}
-	perPlugin2 := &PermitPlugin{name: "permit-plugin-2"}
-	registry, prof := initRegistryAndConfig(t, perPlugin1, perPlugin2)
-
-	// Create the API server and the scheduler with the test plugin set.
-	testCtx, _ := schedulerutils.InitTestSchedulerForFrameworkTest(t, testutils.InitTestAPIServer(t, "multi-permit-plugin", nil), 2, true,
-		scheduler.WithProfiles(prof),
-		scheduler.WithFrameworkOutOfTreeRegistry(registry))
-
-	// Both permit plugins will return Wait for permitting
-	perPlugin1.timeoutPermit = true
-	perPlugin2.timeoutPermit = true
-
-	// Create a test pod.
-	podName := "test-pod"
-	pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-		testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.NS.Name}))
-	if err != nil {
-		t.Errorf("Error while creating a test pod: %v", err)
-	}
-
-	var waitingPod fwk.WaitingPod
-	// Wait until the test pod is actually waiting.
-	wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
-		waitingPod = perPlugin1.fh.GetWaitingPod(pod.UID)
-		return waitingPod != nil, nil
-	})
-
-	// Check the number of pending permits
-	if l := len(waitingPod.GetPendingPlugins()); l != 2 {
-		t.Errorf("Expected the number of pending plugins is 2, but got %d", l)
-	}
-
-	perPlugin1.allowAllPods()
-	// Check the number of pending permits
-	if l := len(waitingPod.GetPendingPlugins()); l != 1 {
-		t.Errorf("Expected the number of pending plugins is 1, but got %d", l)
-	}
-
-	perPlugin2.allowAllPods()
-	if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-		t.Errorf("Expected the pod to be scheduled. error: %v", err)
-	}
-
-	if perPlugin1.numPermitCalled == 0 || perPlugin2.numPermitCalled == 0 {
-		t.Errorf("Expected the permit plugin to be called.")
-	}
-}
-
 // TestPermitPluginsCancelled tests whether all permit plugins are cancelled when pod is rejected.
+// TODO(#143568): Per-pod Permit plugins of PodGroup pods get a context that isn't cancelled when the scheduling cycle ends.
+// To check whether to enable this case for PodGroups after revisiting the behavior.
 func TestPermitPluginsCancelled(t *testing.T) {
 	// Create a plugin registry for testing.
 	perPlugin1 := &PermitPlugin{name: "permit-plugin-1"}
@@ -2165,22 +2305,24 @@ func TestPermitPluginsCancelled(t *testing.T) {
 
 	// Create a test pod.
 	podName := "test-pod"
-	pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-		testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.NS.Name}))
+	pod, err := testutils.CreatePausePod(testCtx.Client(),
+		testutils.InitPausePod(&testutils.PausePodConfig{Name: podName, Namespace: testCtx.Namespace()}))
 	if err != nil {
 		t.Errorf("Error while creating a test pod: %v", err)
 	}
 
 	var waitingPod fwk.WaitingPod
 	// Wait until the test pod is actually waiting.
-	wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
+	if err := wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
 		waitingPod = perPlugin1.fh.GetWaitingPod(pod.UID)
 		return waitingPod != nil, nil
-	})
+	}); err != nil {
+		t.Fatalf("waiting for pod to wait: %v", err)
+	}
 
 	perPlugin1.rejectAllPods()
 	// Wait some time for the permit plugins to be cancelled
-	err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
+	err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
 		p1 := perPlugin1.deepCopy()
 		p2 := perPlugin2.deepCopy()
 		return p1.cancelled && p2.cancelled, nil
@@ -2211,6 +2353,11 @@ func TestCoSchedulingWithPermitPlugin(t *testing.T) {
 		},
 	}
 
+	podPairMatches := func(waitingPod, pairedPod, podAName, podBName string) bool {
+		return (waitingPod == podAName && pairedPod == podBName) ||
+			(waitingPod == podBName && pairedPod == podAName)
+	}
+
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 
@@ -2231,40 +2378,40 @@ func TestCoSchedulingWithPermitPlugin(t *testing.T) {
 
 			// Create two pods. First pod to enter Permit() will wait and a second one will either
 			// reject or allow first one.
-			podA, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "pod-a", Namespace: testCtx.NS.Name}))
+			podA, err := testutils.CreatePausePod(testCtx.Client(),
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: "pod-a", Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating the first pod: %v", err)
 			}
-			podB, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "pod-b", Namespace: testCtx.NS.Name}))
+			podB, err := testutils.CreatePausePod(testCtx.Client(),
+				testutils.InitPausePod(&testutils.PausePodConfig{Name: "pod-b", Namespace: testCtx.Namespace()}))
 			if err != nil {
 				t.Errorf("Error while creating the second pod: %v", err)
 			}
 
 			if test.waitReject {
-				if err = testutils.WaitForPodUnschedulable(testCtx.Ctx, testCtx.ClientSet, podA); err != nil {
+				if err = schedulerutils.WaitForPodUnschedulable(testCtx, testCtx.Client(), podA); err != nil {
 					t.Errorf("Didn't expect the first pod to be scheduled. error: %v", err)
 				}
-				if err = testutils.WaitForPodUnschedulable(testCtx.Ctx, testCtx.ClientSet, podB); err != nil {
+				if err = schedulerutils.WaitForPodUnschedulable(testCtx, testCtx.Client(), podB); err != nil {
 					t.Errorf("Didn't expect the second pod to be scheduled. error: %v", err)
 				}
-				if !((permitPlugin.waitingPod == podA.Name && permitPlugin.rejectingPod == podB.Name) ||
-					(permitPlugin.waitingPod == podB.Name && permitPlugin.rejectingPod == podA.Name)) {
+				p := permitPlugin.deepCopy()
+				if !podPairMatches(p.waitingPod, p.rejectingPod, podA.Name, podB.Name) {
 					t.Errorf("Expect one pod to wait and another pod to reject instead %s waited and %s rejected.",
-						permitPlugin.waitingPod, permitPlugin.rejectingPod)
+						p.waitingPod, p.rejectingPod)
 				}
 			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, podA); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), podA); err != nil {
 					t.Errorf("Expected the first pod to be scheduled. error: %v", err)
 				}
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, podB); err != nil {
+				if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), podB); err != nil {
 					t.Errorf("Expected the second pod to be scheduled. error: %v", err)
 				}
-				if !((permitPlugin.waitingPod == podA.Name && permitPlugin.allowingPod == podB.Name) ||
-					(permitPlugin.waitingPod == podB.Name && permitPlugin.allowingPod == podA.Name)) {
+				p := permitPlugin.deepCopy()
+				if !podPairMatches(p.waitingPod, p.allowingPod, podA.Name, podB.Name) {
 					t.Errorf("Expect one pod to wait and another pod to allow instead %s waited and %s allowed.",
-						permitPlugin.waitingPod, permitPlugin.allowingPod)
+						p.waitingPod, p.allowingPod)
 				}
 			}
 
@@ -2278,7 +2425,7 @@ func TestCoSchedulingWithPermitPlugin(t *testing.T) {
 
 // TestFilterPlugin tests invocation of filter plugins.
 func TestFilterPlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "filter-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "filter-plugin")
 
 	tests := []struct {
 		name string
@@ -2294,48 +2441,55 @@ func TestFilterPlugin(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register only a filter plugin.
-			filterPlugin := &FilterPlugin{}
-			registry, prof := initRegistryAndConfig(t, filterPlugin)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+				}
 
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 1, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
+				// Create a plugin registry for testing. Register only a filter plugin.
+				filterPlugin := &FilterPlugin{}
+				registry, prof := initRegistryAndConfig(t, filterPlugin)
 
-			filterPlugin.failFilter = test.fail
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
-			}
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 1, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
 
-			if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Expected a scheduling error, but got: %v", err)
+				filterPlugin.failFilter = test.fail
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
 				}
-				if filterPlugin.numFilterCalled < 1 {
-					t.Errorf("Expected the filter plugin to be called at least 1 time, but got %v.", filterPlugin.numFilterCalled)
+
+				if test.fail {
+					if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Expected a scheduling error, but got: %v", err)
+					}
+					if filterPlugin.numFilterCalled < 1 {
+						t.Errorf("Expected the filter plugin to be called at least 1 time, but got %v.", filterPlugin.numFilterCalled)
+					}
+				} else {
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Expected the pod to be scheduled. error: %v", err)
+					}
+					if filterPlugin.numFilterCalled != 1 {
+						t.Errorf("Expected the filter plugin to be called 1 time, but got %v.", filterPlugin.numFilterCalled)
+					}
 				}
-			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Expected the pod to be scheduled. error: %v", err)
-				}
-				if filterPlugin.numFilterCalled != 1 {
-					t.Errorf("Expected the filter plugin to be called 1 time, but got %v.", filterPlugin.numFilterCalled)
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
 // TestPreScorePlugin tests invocation of pre-score plugins.
 func TestPreScorePlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "pre-score-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "pre-score-plugin")
 
 	tests := []struct {
 		name string
@@ -2351,46 +2505,53 @@ func TestPreScorePlugin(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register only a pre-score plugin.
-			preScorePlugin := &PreScorePlugin{}
-			registry, prof := initRegistryAndConfig(t, preScorePlugin)
-
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
-
-			preScorePlugin.failPreScore = test.fail
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet,
-				testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.NS.Name}))
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
-			}
-
-			if test.fail {
-				if err = wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false,
-					testutils.PodSchedulingError(testCtx.ClientSet, pod.Namespace, pod.Name)); err != nil {
-					t.Errorf("Expected a scheduling error, but got: %v", err)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", test.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 				}
-			} else {
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, pod); err != nil {
-					t.Errorf("Expected the pod to be scheduled. error: %v", err)
-				}
-			}
 
-			if preScorePlugin.numPreScoreCalled == 0 {
-				t.Errorf("Expected the pre-score plugin to be called.")
-			}
-		})
+				// Create a plugin registry for testing. Register only a pre-score plugin.
+				preScorePlugin := &PreScorePlugin{}
+				registry, prof := initRegistryAndConfig(t, preScorePlugin)
+
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 2, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
+
+				preScorePlugin.failPreScore = test.fail
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx,
+					testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
+				}
+
+				if test.fail {
+					if err = wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false,
+						schedulerutils.PodSchedulingError(testCtx.Client(), pod.Namespace, pod.Name)); err != nil {
+						t.Errorf("Expected a scheduling error, but got: %v", err)
+					}
+				} else {
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), pod); err != nil {
+						t.Errorf("Expected the pod to be scheduled. error: %v", err)
+					}
+				}
+
+				if preScorePlugin.numPreScoreCalled == 0 {
+					t.Errorf("Expected the pre-score plugin to be called.")
+				}
+			})
+		}
 	}
 }
 
 // TestPreEnqueuePlugin tests invocation of enqueue plugins.
 func TestPreEnqueuePlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "enqueue-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "enqueue-plugin")
 
 	tests := []struct {
 		name         string
@@ -2399,54 +2560,61 @@ func TestPreEnqueuePlugin(t *testing.T) {
 	}{
 		{
 			name:         "pod is admitted to enqueue",
-			pod:          st.MakePod().Name("p").Namespace(testContext.NS.Name).Container("pause").Obj(),
+			pod:          st.MakePod().Name("p").Namespace(testContext.Namespace()).Container("pause").Obj(),
 			admitEnqueue: true,
 		},
 		{
 			name:         "pod is not admitted to enqueue",
-			pod:          st.MakePod().Name("p").Namespace(testContext.NS.Name).SchedulingGates([]string{"foo"}).Container("pause").Obj(),
+			pod:          st.MakePod().Name("p").Namespace(testContext.Namespace()).SchedulingGates([]string{"foo"}).Container("pause").Obj(),
 			admitEnqueue: false,
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register only a filter plugin.
-			enqueuePlugin := &PreEnqueuePlugin{}
-			// Plumb a preFilterPlugin to verify if it's called or not.
-			preFilterPlugin := &PreFilterPlugin{}
-			registry, prof := initRegistryAndConfig(t, enqueuePlugin, preFilterPlugin)
+	// Test scheduling scenarios treating the pod as individual or part of a pod group.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", tt.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+				}
 
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 1, true,
-				scheduler.WithProfiles(prof),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry))
-			defer teardown()
+				// Create a plugin registry for testing. Register only a filter plugin.
+				enqueuePlugin := &PreEnqueuePlugin{}
+				// Plumb a preFilterPlugin to verify if it's called or not.
+				preFilterPlugin := &PreFilterPlugin{}
+				registry, prof := initRegistryAndConfig(t, enqueuePlugin, preFilterPlugin)
 
-			enqueuePlugin.admit = tt.admitEnqueue
-			// Create a best effort pod.
-			pod, err := testutils.CreatePausePod(testCtx.ClientSet, tt.pod)
-			if err != nil {
-				t.Errorf("Error while creating a test pod: %v", err)
-			}
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 1, true,
+					scheduler.WithProfiles(prof),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry))
+				defer teardown()
 
-			if tt.admitEnqueue {
-				if err := testutils.WaitForPodToScheduleWithTimeout(testCtx.Ctx, testCtx.ClientSet, pod, 10*time.Second); err != nil {
-					t.Errorf("Expected the pod to be schedulable, but got: %v", err)
+				enqueuePlugin.admit = tt.admitEnqueue
+				// Create a best effort pod.
+				pod, err := schedulerutils.CreatePausePod(testCtx, tt.pod, scheduleAsPodGroup)
+				if err != nil {
+					t.Fatalf("Error while creating a test pod: %v", err)
 				}
-				// Also verify enqueuePlugin is called.
-				if enqueuePlugin.called.Load() == 0 {
-					t.Errorf("Expected the enqueuePlugin plugin to be called at least once, but got 0")
+
+				if tt.admitEnqueue {
+					if err := schedulerutils.WaitForPodToScheduleWithTimeout(testCtx, testCtx.Client(), pod, 10*time.Second); err != nil {
+						t.Errorf("Expected the pod to be schedulable, but got: %v", err)
+					}
+					// Also verify enqueuePlugin is called.
+					if enqueuePlugin.called.Load() == 0 {
+						t.Errorf("Expected the enqueuePlugin plugin to be called at least once, but got 0")
+					}
+				} else {
+					if err := schedulerutils.WaitForPodSchedulingGated(testCtx, testCtx.Client(), pod, 10*time.Second); err != nil {
+						t.Errorf("Expected the pod to be scheduling waiting, but got: %v", err)
+					}
+					// Also verify preFilterPlugin is not called.
+					if called := preFilterPlugin.numPreFilterCalled.Load(); called != 0 {
+						t.Errorf("Expected the preFilter plugin not to be called, but got %v", called)
+					}
 				}
-			} else {
-				if err := testutils.WaitForPodSchedulingGated(testCtx.Ctx, testCtx.ClientSet, pod, 10*time.Second); err != nil {
-					t.Errorf("Expected the pod to be scheduling waiting, but got: %v", err)
-				}
-				// Also verify preFilterPlugin is not called.
-				if called := preFilterPlugin.numPreFilterCalled.Load(); called != 0 {
-					t.Errorf("Expected the preFilter plugin not to be called, but got %v", called)
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -2458,9 +2626,9 @@ func TestPreEnqueuePlugin(t *testing.T) {
 //
 // - when waitingPods get deleted externally, it'd trigger moving unschedulable Pods
 func TestPreemptWithPermitPlugin(t *testing.T) {
-	testContext := testutils.InitTestAPIServer(t, "preempt-with-permit-plugin", nil)
+	testContext := schedulerutils.InitTestAPIServerWithPodGroupAPI(t, "preempt-with-permit-plugin")
 
-	ns := testContext.NS.Name
+	ns := testContext.Namespace()
 	lowPriority, midPriority, highPriority := int32(100), int32(150), int32(300)
 	resReq := map[v1.ResourceName]string{
 		v1.ResourceCPU:    "200m",
@@ -2484,6 +2652,7 @@ func TestPreemptWithPermitPlugin(t *testing.T) {
 		runningPod             *v1.Pod
 		waitingPod             *v1.Pod
 		preemptor              *v1.Pod
+		skipScheduleAsPodGroup bool
 	}{
 		{
 			name:                   "waiting pod is not physically deleted upon preemption",
@@ -2491,6 +2660,9 @@ func TestPreemptWithPermitPlugin(t *testing.T) {
 			runningPod:             st.MakePod().Name("running-pod").Namespace(ns).Priority(lowPriority).Req(resReq).ZeroTerminationGracePeriod().Obj(),
 			waitingPod:             st.MakePod().Name("waiting-pod").Namespace(ns).Priority(midPriority).Req(resReq).ZeroTerminationGracePeriod().Obj(),
 			preemptor:              st.MakePod().Name("preemptor-pod").Namespace(ns).Priority(highPriority).Req(preemptorReq).ZeroTerminationGracePeriod().Obj(),
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected while waiting on per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			// The waiting Pod has once gone through the scheduling cycle,
@@ -2500,6 +2672,9 @@ func TestPreemptWithPermitPlugin(t *testing.T) {
 			maxNumWaitingPodCalled: 2,
 			waitingPod:             st.MakePod().Name("waiting-pod").Namespace(ns).Priority(lowPriority).Req(resReq).ZeroTerminationGracePeriod().Obj(),
 			preemptor:              st.MakePod().Name("preemptor-pod").Namespace(ns).Priority(highPriority).Req(preemptorReq).ZeroTerminationGracePeriod().Obj(),
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected while waiting on per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:                   "deleting a waiting pod to trigger retrying unschedulable pods immediately",
@@ -2510,134 +2685,144 @@ func TestPreemptWithPermitPlugin(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create a plugin registry for testing. Register a permit and a filter plugin.
-			permitPlugin := &PermitPlugin{}
-			// Inject a fake filter plugin to use its internal `numFilterCalled` to verify
-			// how many times a Pod gets tried scheduling.
-			filterPlugin := &FilterPlugin{numCalledPerPod: make(map[string]int)}
-			registry := frameworkruntime.Registry{
-				permitPluginName: newPlugin(permitPlugin),
-				filterPluginName: newPlugin(filterPlugin),
+	// Test scheduling scenarios treating the pod as individual or part of a pod group if applicable.
+	for _, scheduleAsPodGroup := range []bool{false, true} {
+		for _, tt := range tests {
+			if scheduleAsPodGroup && tt.skipScheduleAsPodGroup {
+				continue
 			}
+			t.Run(fmt.Sprintf("%s (Schedule as PodGroup: %v)", tt.name, scheduleAsPodGroup), func(t *testing.T) {
+				if scheduleAsPodGroup {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+				}
 
-			// Setup initial permit and filter plugins in the profile.
-			cfg := configtesting.V1ToInternalWithDefaults(t, configv1.KubeSchedulerConfiguration{
-				Profiles: []configv1.KubeSchedulerProfile{
-					{
-						SchedulerName: ptr.To(v1.DefaultSchedulerName),
-						Plugins: &configv1.Plugins{
-							Permit: configv1.PluginSet{
-								Enabled: []configv1.Plugin{
-									{Name: permitPluginName},
+				// Create a plugin registry for testing. Register a permit and a filter plugin.
+				permitPlugin := &PermitPlugin{}
+				// Inject a fake filter plugin to use its internal `numFilterCalled` to verify
+				// how many times a Pod gets tried scheduling.
+				filterPlugin := &FilterPlugin{numCalledPerPod: make(map[string]int)}
+				registry := frameworkruntime.Registry{
+					permitPluginName: newPlugin(permitPlugin),
+					filterPluginName: newPlugin(filterPlugin),
+				}
+
+				// Setup initial permit and filter plugins in the profile.
+				cfg := configtesting.V1ToInternalWithDefaults(t, configv1.KubeSchedulerConfiguration{
+					Profiles: []configv1.KubeSchedulerProfile{
+						{
+							SchedulerName: new(v1.DefaultSchedulerName),
+							Plugins: &configv1.Plugins{
+								Permit: configv1.PluginSet{
+									Enabled: []configv1.Plugin{
+										{Name: permitPluginName},
+									},
 								},
-							},
-							Filter: configv1.PluginSet{
-								// Ensure the fake filter plugin is always called; otherwise noderesources
-								// would fail first and exit the Filter phase.
-								Enabled: []configv1.Plugin{
-									{Name: filterPluginName},
-									{Name: noderesources.Name},
-								},
-								Disabled: []configv1.Plugin{
-									{Name: noderesources.Name},
+								Filter: configv1.PluginSet{
+									// Ensure the fake filter plugin is always called; otherwise noderesources
+									// would fail first and exit the Filter phase.
+									Enabled: []configv1.Plugin{
+										{Name: filterPluginName},
+										{Name: noderesources.Name},
+									},
+									Disabled: []configv1.Plugin{
+										{Name: noderesources.Name},
+									},
 								},
 							},
 						},
 					},
-				},
+				})
+
+				testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 0, true,
+					scheduler.WithProfiles(cfg.Profiles...),
+					scheduler.WithFrameworkOutOfTreeRegistry(registry),
+				)
+				defer teardown()
+
+				_, err := schedulerutils.CreateAndWaitForNodesInCache(testCtx, "test-node", st.MakeNode().Capacity(nodeRes), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				permitPlugin.waitAndAllowPermit = true
+				permitPlugin.waitingPod = "waiting-pod"
+
+				if r := tt.runningPod; r != nil {
+					if _, err := schedulerutils.CreatePausePod(testCtx, r, scheduleAsPodGroup); err != nil {
+						t.Fatalf("Error while creating the running pod: %v", err)
+					}
+					// Wait until the pod to be scheduled.
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), r); err != nil {
+						t.Fatalf("The running pod is expected to be scheduled: %v", err)
+					}
+				}
+
+				if w := tt.waitingPod; w != nil {
+					if _, err := schedulerutils.CreatePausePod(testCtx, w, scheduleAsPodGroup); err != nil {
+						t.Fatalf("Error while creating the waiting pod: %v", err)
+					}
+					// Wait until the waiting-pod is actually waiting.
+					if err := wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
+						w := false
+						permitPlugin.fh.IterateOverWaitingPods(func(wp fwk.WaitingPod) { w = true })
+						return w, nil
+					}); err != nil {
+						t.Fatalf("The waiting pod is expected to be waiting: %v", err)
+					}
+				}
+
+				if p := tt.preemptor; p != nil {
+					if _, err := testutils.CreatePausePod(testCtx.Client(), p); err != nil {
+						t.Fatalf("Error while creating the preemptor pod: %v", err)
+					}
+					// Delete the waiting pod if specified.
+					if w := tt.waitingPod; w != nil && tt.deleteWaitingPod {
+						if err := schedulerutils.DeletePod(testCtx, testCtx.Client(), w.Name, w.Namespace); err != nil {
+							t.Fatalf("Error while deleting the waiting pod: %v", err)
+						}
+					}
+					if err = schedulerutils.WaitForPodToSchedule(testCtx, testCtx.Client(), p); err != nil {
+						t.Fatalf("Expected the preemptor pod to be scheduled. error: %v", err)
+					}
+				}
+
+				if w := tt.waitingPod; w != nil {
+					if err := wait.PollUntilContextTimeout(testCtx, 200*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+						w := false
+						permitPlugin.fh.IterateOverWaitingPods(func(wp fwk.WaitingPod) { w = true })
+						return !w, nil
+					}); err != nil {
+						t.Fatalf("Expected the waiting pod to get preempted.")
+					}
+
+					p := filterPlugin.deepCopy()
+					waitingPodCalled := p.numCalledPerPod[fmt.Sprintf("%v/%v", w.Namespace, w.Name)]
+					if waitingPodCalled > tt.maxNumWaitingPodCalled {
+						t.Fatalf("Expected the waiting pod to be called %v times at most, but got %v", tt.maxNumWaitingPodCalled, waitingPodCalled)
+					}
+
+					if !tt.deleteWaitingPod {
+						// Expect the waitingPod to be still present.
+						if _, err := schedulerutils.GetPod(testCtx, testCtx.Client(), w.Name, w.Namespace); err != nil {
+							t.Error("Get waiting pod in waiting pod failed.")
+						}
+					}
+
+					if permitPlugin.deepCopy().numPermitCalled == 0 {
+						t.Errorf("Expected the permit plugin to be called.")
+					}
+				}
+
+				if r := tt.runningPod; r != nil {
+					// Expect the runningPod to be deleted physically.
+					if _, err = schedulerutils.GetPod(testCtx, testCtx.Client(), r.Name, r.Namespace); err == nil {
+						t.Error("The running pod still exists.")
+					} else if !errors.IsNotFound(err) {
+						t.Errorf("Get running pod failed: %v", err)
+					}
+				}
 			})
-
-			testCtx, teardown := schedulerutils.InitTestSchedulerForFrameworkTest(t, testContext, 0, true,
-				scheduler.WithProfiles(cfg.Profiles...),
-				scheduler.WithFrameworkOutOfTreeRegistry(registry),
-			)
-			defer teardown()
-
-			_, err := testutils.CreateAndWaitForNodesInCache(testCtx, "test-node", st.MakeNode().Capacity(nodeRes), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			permitPlugin.waitAndAllowPermit = true
-			permitPlugin.waitingPod = "waiting-pod"
-
-			if r := tt.runningPod; r != nil {
-				if _, err := testutils.CreatePausePod(testCtx.ClientSet, r); err != nil {
-					t.Fatalf("Error while creating the running pod: %v", err)
-				}
-				// Wait until the pod to be scheduled.
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, r); err != nil {
-					t.Fatalf("The running pod is expected to be scheduled: %v", err)
-				}
-			}
-
-			if w := tt.waitingPod; w != nil {
-				if _, err := testutils.CreatePausePod(testCtx.ClientSet, w); err != nil {
-					t.Fatalf("Error while creating the waiting pod: %v", err)
-				}
-				// Wait until the waiting-pod is actually waiting.
-				if err := wait.PollUntilContextTimeout(testCtx.Ctx, 10*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
-					w := false
-					permitPlugin.fh.IterateOverWaitingPods(func(wp fwk.WaitingPod) { w = true })
-					return w, nil
-				}); err != nil {
-					t.Fatalf("The waiting pod is expected to be waiting: %v", err)
-				}
-			}
-
-			if p := tt.preemptor; p != nil {
-				if _, err := testutils.CreatePausePod(testCtx.ClientSet, p); err != nil {
-					t.Fatalf("Error while creating the preemptor pod: %v", err)
-				}
-				// Delete the waiting pod if specified.
-				if w := tt.waitingPod; w != nil && tt.deleteWaitingPod {
-					if err := testutils.DeletePod(testCtx.ClientSet, w.Name, w.Namespace); err != nil {
-						t.Fatalf("Error while deleting the waiting pod: %v", err)
-					}
-				}
-				if err = testutils.WaitForPodToSchedule(testCtx.Ctx, testCtx.ClientSet, p); err != nil {
-					t.Fatalf("Expected the preemptor pod to be scheduled. error: %v", err)
-				}
-			}
-
-			if w := tt.waitingPod; w != nil {
-				if err := wait.PollUntilContextTimeout(testCtx.Ctx, 200*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
-					w := false
-					permitPlugin.fh.IterateOverWaitingPods(func(wp fwk.WaitingPod) { w = true })
-					return !w, nil
-				}); err != nil {
-					t.Fatalf("Expected the waiting pod to get preempted.")
-				}
-
-				p := filterPlugin.deepCopy()
-				waitingPodCalled := p.numCalledPerPod[fmt.Sprintf("%v/%v", w.Namespace, w.Name)]
-				if waitingPodCalled > tt.maxNumWaitingPodCalled {
-					t.Fatalf("Expected the waiting pod to be called %v times at most, but got %v", tt.maxNumWaitingPodCalled, waitingPodCalled)
-				}
-
-				if !tt.deleteWaitingPod {
-					// Expect the waitingPod to be still present.
-					if _, err := testutils.GetPod(testCtx.ClientSet, w.Name, w.Namespace); err != nil {
-						t.Error("Get waiting pod in waiting pod failed.")
-					}
-				}
-
-				if permitPlugin.numPermitCalled == 0 {
-					t.Errorf("Expected the permit plugin to be called.")
-				}
-			}
-
-			if r := tt.runningPod; r != nil {
-				// Expect the runningPod to be deleted physically.
-				if _, err = testutils.GetPod(testCtx.ClientSet, r.Name, r.Namespace); err == nil {
-					t.Error("The running pod still exists.")
-				} else if !errors.IsNotFound(err) {
-					t.Errorf("Get running pod failed: %v", err)
-				}
-			}
-		})
+		}
 	}
 }
 
@@ -2736,8 +2921,8 @@ func TestActivatePods(t *testing.T) {
 		scheduler.WithProfiles(cfg.Profiles...),
 		scheduler.WithFrameworkOutOfTreeRegistry(registry))
 
-	cs := testCtx.ClientSet
-	ns := testCtx.NS.Name
+	cs := testCtx.Client()
+	ns := testCtx.Namespace()
 	pause := imageutils.GetPauseImageName()
 
 	// Firstly create 2 executor pods.
@@ -2746,14 +2931,14 @@ func TestActivatePods(t *testing.T) {
 		name := fmt.Sprintf("executor-%v", i)
 		executor := st.MakePod().Name(name).Namespace(ns).Label("executor", "").Container(pause).Obj()
 		pods = append(pods, executor)
-		if _, err := cs.CoreV1().Pods(executor.Namespace).Create(testCtx.Ctx, executor, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods(executor.Namespace).Create(testCtx, executor, metav1.CreateOptions{}); err != nil {
 			t.Fatalf("Failed to create pod %v: %v", executor.Name, err)
 		}
 	}
 
 	// Wait for the 2 executor pods to be unschedulable.
 	for _, pod := range pods {
-		if err := testutils.WaitForPodUnschedulable(testCtx.Ctx, cs, pod); err != nil {
+		if err := schedulerutils.WaitForPodUnschedulable(testCtx, cs, pod); err != nil {
 			t.Errorf("Failed to wait for Pod %v to be unschedulable: %v", pod.Name, err)
 		}
 	}
@@ -2761,13 +2946,13 @@ func TestActivatePods(t *testing.T) {
 	// Create a driver pod.
 	driver := st.MakePod().Name("driver").Namespace(ns).Label("driver", "").Container(pause).Obj()
 	pods = append(pods, driver)
-	if _, err := cs.CoreV1().Pods(driver.Namespace).Create(testCtx.Ctx, driver, metav1.CreateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods(driver.Namespace).Create(testCtx, driver, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Failed to create pod %v: %v", driver.Name, err)
 	}
 
 	// Verify all pods to be scheduled.
 	for _, pod := range pods {
-		if err := testutils.WaitForPodToScheduleWithTimeout(testCtx.Ctx, cs, pod, wait.ForeverTestTimeout); err != nil {
+		if err := schedulerutils.WaitForPodToScheduleWithTimeout(testCtx, cs, pod, wait.ForeverTestTimeout); err != nil {
 			t.Fatalf("Failed to wait for Pod %v to be schedulable: %v", pod.Name, err)
 		}
 	}
@@ -2908,17 +3093,17 @@ func TestPreEnqueuePluginEventsToRegister(t *testing.T) {
 			t.Log("Create the gated pod")
 
 			// Create a pod with schedulingGates.
-			gatedPod := st.MakePod().Name("p").Namespace(testContext.NS.Name).
+			gatedPod := st.MakePod().Name("p").Namespace(testContext.Namespace()).
 				SchedulingGates([]string{"foo"}).
 				PodAffinity("kubernetes.io/hostname", &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}, st.PodAffinityWithRequiredReq).
 				Container("pause").Obj()
-			gatedPod, err := testutils.CreatePausePod(testCtx.ClientSet, gatedPod)
+			gatedPod, err := testutils.CreatePausePod(testCtx.Client(), gatedPod)
 			if err != nil {
 				t.Errorf("Error while creating a gated pod: %v", err)
 				return
 			}
 
-			if err := testutils.WaitForPodSchedulingGated(testCtx.Ctx, testCtx.ClientSet, gatedPod, 10*time.Second); err != nil {
+			if err := schedulerutils.WaitForPodSchedulingGated(testCtx, testCtx.Client(), gatedPod, 10*time.Second); err != nil {
 				t.Errorf("Expected the pod to be gated, but got: %v", err)
 				return
 			}
@@ -2930,9 +3115,9 @@ func TestPreEnqueuePluginEventsToRegister(t *testing.T) {
 			t.Log("Create the pause pod")
 
 			// Create a best effort pod.
-			pausePod, err := testutils.CreatePausePod(testCtx.ClientSet, testutils.InitPausePod(&testutils.PausePodConfig{
+			pausePod, err := testutils.CreatePausePod(testCtx.Client(), testutils.InitPausePod(&testutils.PausePodConfig{
 				Name:      "pause-pod",
-				Namespace: testCtx.NS.Name,
+				Namespace: testCtx.Namespace(),
 				Labels:    map[string]string{"foo": "bar"},
 			}))
 			if err != nil {
@@ -2941,7 +3126,7 @@ func TestPreEnqueuePluginEventsToRegister(t *testing.T) {
 			}
 
 			// Wait for the pod schedulabled.
-			if err := testutils.WaitForPodToScheduleWithTimeout(testCtx.Ctx, testCtx.ClientSet, pausePod, 10*time.Second); err != nil {
+			if err := schedulerutils.WaitForPodToScheduleWithTimeout(testCtx, testCtx.Client(), pausePod, 10*time.Second); err != nil {
 				t.Errorf("Expected the pod to be schedulable, but got: %v", err)
 				return
 			}
@@ -2949,20 +3134,20 @@ func TestPreEnqueuePluginEventsToRegister(t *testing.T) {
 			t.Log("Update the pause pod")
 
 			// Update the pod which will trigger the requeue logic if plugin registers the events.
-			pausePod, err = testCtx.ClientSet.CoreV1().Pods(pausePod.Namespace).Get(testCtx.Ctx, pausePod.Name, metav1.GetOptions{})
+			pausePod, err = testCtx.Client().CoreV1().Pods(pausePod.Namespace).Get(testCtx, pausePod.Name, metav1.GetOptions{})
 			if err != nil {
 				t.Errorf("Error while getting a pod: %v", err)
 				return
 			}
 			pausePod.Annotations = map[string]string{"foo": "bar"}
-			_, err = testCtx.ClientSet.CoreV1().Pods(pausePod.Namespace).Update(testCtx.Ctx, pausePod, metav1.UpdateOptions{})
+			_, err = testCtx.Client().CoreV1().Pods(pausePod.Namespace).Update(testCtx, pausePod, metav1.UpdateOptions{})
 			if err != nil {
 				t.Errorf("Error while updating a pod: %v", err)
 				return
 			}
 
 			// Pod should still be unschedulable because scheduling gates still exist, theoretically, it's a waste rescheduling.
-			if err := testutils.WaitForPodSchedulingGated(testCtx.Ctx, testCtx.ClientSet, gatedPod, 10*time.Second); err != nil {
+			if err := schedulerutils.WaitForPodSchedulingGated(testCtx, testCtx.Client(), gatedPod, 10*time.Second); err != nil {
 				t.Errorf("Expected the pod to be gated, but got: %v", err)
 				return
 			}
@@ -2974,20 +3159,20 @@ func TestPreEnqueuePluginEventsToRegister(t *testing.T) {
 			t.Log("Remove the scheduling gate")
 
 			// Remove gated pod's scheduling gates.
-			gatedPod, err = testCtx.ClientSet.CoreV1().Pods(gatedPod.Namespace).Get(testCtx.Ctx, gatedPod.Name, metav1.GetOptions{})
+			gatedPod, err = testCtx.Client().CoreV1().Pods(gatedPod.Namespace).Get(testCtx, gatedPod.Name, metav1.GetOptions{})
 			if err != nil {
 				t.Errorf("Error while getting a pod: %v", err)
 				return
 			}
 			gatedPod.Spec.SchedulingGates = nil
-			_, err = testCtx.ClientSet.CoreV1().Pods(gatedPod.Namespace).Update(testCtx.Ctx, gatedPod, metav1.UpdateOptions{})
+			_, err = testCtx.Client().CoreV1().Pods(gatedPod.Namespace).Update(testCtx, gatedPod, metav1.UpdateOptions{})
 			if err != nil {
 				t.Errorf("Error while updating a pod: %v", err)
 				return
 			}
 
 			if expectedScheduled {
-				if err := testutils.WaitForPodToScheduleWithTimeout(testCtx.Ctx, testCtx.ClientSet, gatedPod, 10*time.Second); err != nil {
+				if err := schedulerutils.WaitForPodToScheduleWithTimeout(testCtx, testCtx.Client(), gatedPod, 10*time.Second); err != nil {
 					t.Errorf("Expected the pod to be schedulable, but got: %v", err)
 				}
 				return
@@ -2995,7 +3180,7 @@ func TestPreEnqueuePluginEventsToRegister(t *testing.T) {
 			// wait for some time to ensure that the schedulerQueue has completed processing the podUpdate event.
 			time.Sleep(time.Second)
 			// pod shouldn't be scheduled if we didn't register podUpdate event for schedulingGates plugin
-			if err := testutils.WaitForPodSchedulingGated(testCtx.Ctx, testCtx.ClientSet, gatedPod, 10*time.Second); err != nil {
+			if err := schedulerutils.WaitForPodSchedulingGated(testCtx, testCtx.Client(), gatedPod, 10*time.Second); err != nil {
 				t.Errorf("Expected the pod to be gated, but got: %v", err)
 				return
 			}

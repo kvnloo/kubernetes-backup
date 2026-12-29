@@ -41,10 +41,15 @@ func init() {
 			},
 			"metadata.generation": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueInvalid", Origin: "monotonic"},
+				{ErrorType: "FieldValueInvalid", Origin: "update"},
 			},
 			"metadata.managedFields[*].operation": {
 				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
+			},
+			"metadata.namespace": {
+				{ErrorType: "FieldValueInvalid", Origin: "immutable"},
 			},
 			"metadata.ownerReferences[*].apiVersion": {
 				{ErrorType: "FieldValueRequired"},
@@ -64,6 +69,11 @@ func init() {
 			"spec": {
 				{ErrorType: "FieldValueInvalid", Origin: "immutable"},
 			},
+			"spec.defaultPartitionTypeAttribute": {
+				{ErrorType: "FieldValueForbidden"},
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-resource-fully-qualified-name"},
+				{ErrorType: "FieldValueTooLong", Origin: "format=k8s-resource-fully-qualified-name"},
+			},
 			"spec.driver": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name-caseless"},
 				{ErrorType: "FieldValueRequired"},
@@ -75,6 +85,7 @@ func init() {
 			},
 			"spec.poolName": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-resource-pool-name"},
+				{ErrorType: "FieldValueTooLong", Origin: "format=k8s-resource-pool-name"},
 			},
 			"status.conditions": {
 				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
@@ -82,14 +93,22 @@ func init() {
 			"status.conditions[*]": {
 				{ErrorType: "FieldValueDuplicate"},
 			},
+			"status.conditions[*].message": {
+				{ErrorType: "FieldValueTooLong", Origin: "maxBytes"},
+			},
 			"status.conditions[*].observedGeneration": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"status.conditions[*].reason": {
+				{ErrorType: "FieldValueRequired"},
+				{ErrorType: "FieldValueTooLong", Origin: "maxBytes"},
 			},
 			"status.conditions[*].status": {
 				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"status.conditions[*].type": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"status.poolCount": {
@@ -116,12 +135,56 @@ func init() {
 			"status.pools[*].nodeName": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name"},
 			},
+			"status.pools[*].partitionSummary": {
+				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
+			},
+			"status.pools[*].partitionSummary[*]": {
+				{ErrorType: "FieldValueDuplicate"},
+			},
+			"status.pools[*].partitionSummary[*].allocatable": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].partitionSummary[*].attribute": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].partitionSummary[*].total": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].partitionSummary[*].type": {
+				{ErrorType: "FieldValueRequired"},
+			},
 			"status.pools[*].poolName": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-resource-pool-name"},
 				{ErrorType: "FieldValueRequired"},
+				{ErrorType: "FieldValueTooLong", Origin: "format=k8s-resource-pool-name"},
 			},
 			"status.pools[*].resourceSliceCount": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"status.pools[*].shareableSummary.capacity": {
+				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
+			},
+			"status.pools[*].shareableSummary.capacity[*].available": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].shareableSummary.capacity[*].consumed": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].shareableSummary.capacity[*].name": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].shareableSummary.capacity[*].total": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].shareableSummary.fullyAvailableDevices": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"status.pools[*].shareableSummary.partiallyAvailableDevices": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
 			},
 			"status.pools[*].totalDevices": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},

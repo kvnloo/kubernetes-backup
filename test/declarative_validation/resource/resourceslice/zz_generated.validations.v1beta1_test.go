@@ -41,10 +41,15 @@ func init() {
 			},
 			"metadata.generation": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueInvalid", Origin: "monotonic"},
+				{ErrorType: "FieldValueInvalid", Origin: "update"},
 			},
 			"metadata.managedFields[*].operation": {
 				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
+			},
+			"metadata.namespace": {
+				{ErrorType: "FieldValueInvalid", Origin: "immutable"},
 			},
 			"metadata.ownerReferences[*].apiVersion": {
 				{ErrorType: "FieldValueRequired"},
@@ -79,6 +84,13 @@ func init() {
 			"spec.devices[*].basic.consumesCounters[*]": {
 				{ErrorType: "FieldValueDuplicate"},
 			},
+			"spec.devices[*].basic.consumesCounters[*].compatibilityGroups": {
+				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
+			},
+			"spec.devices[*].basic.consumesCounters[*].compatibilityGroups[*]": {
+				{ErrorType: "FieldValueDuplicate"},
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
+			},
 			"spec.devices[*].basic.consumesCounters[*].counterSet": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
 				{ErrorType: "FieldValueRequired"},
@@ -87,9 +99,32 @@ func init() {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.devices[*].basic.consumesCounters[*].counters[*]": {
+				{ErrorType: "FieldValueInvalid", Origin: "union"},
+			},
+			"spec.devices[*].basic.consumesCounters[*].counters[*].value": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.devices[*].basic.consumesCounters[*].counters[*].valueFrom.capacityName": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.devices[*].basic.nodeAllocatableResources[*].mapping": {
+				{ErrorType: "FieldValueInvalid", Origin: "union"},
+			},
+			"spec.devices[*].basic.nodeAllocatableResources[*].mapping.capacityKey": {
+				{ErrorType: "FieldValueRequired", Origin: "dependentRequired"},
+			},
+			"spec.devices[*].basic.nodeAllocatableResources[*].mapping.capacityMultiplier": {
+				{ErrorType: "FieldValueRequired", Origin: "dependentRequired"},
+			},
 			"spec.devices[*].basic.taints[*].effect": {
 				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.partitionTypeAttribute": {
+				{ErrorType: "FieldValueForbidden"},
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-resource-fully-qualified-name"},
+				{ErrorType: "FieldValueTooLong", Origin: "format=k8s-resource-fully-qualified-name"},
 			},
 			"spec.sharedCounters": {
 				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
@@ -101,9 +136,16 @@ func init() {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.sharedCounters[*].counters[*].value": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 			"spec.sharedCounters[*].name": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
 				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.skipNodeOperations[*]": {
+				{ErrorType: "FieldValueDuplicate"},
+				{ErrorType: "FieldValueNotSupported"},
 			},
 		},
 	)

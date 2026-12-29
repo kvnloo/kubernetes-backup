@@ -1010,6 +1010,41 @@ func TestCustomToUnstructuredTopLevel(t *testing.T) {
 			assert.Equal(t, expected, result)
 		})
 	}
+
+	t.Run("TopLevelKeys", func(t *testing.T) {
+		t.Parallel()
+		type Inlined struct {
+			Kind string `json:"kind,omitempty"`
+		}
+		type TopLevelObj struct {
+			Inlined `json:",inline"`
+			Spec    map[string]string `json:"spec,omitempty"`
+			Status  map[string]string `json:"status,omitempty"`
+		}
+		orig := &TopLevelObj{
+			Inlined: Inlined{Kind: "Pod"},
+			Spec:    map[string]string{"a": "1"},
+			Status:  map[string]string{"phase": "Pending"},
+		}
+		topKeys := map[string]interface{}{"status": nil}
+		u, err := runtime.DefaultUnstructuredConverter.ToUnstructuredTopLevel(orig, topKeys)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]interface{}{
+			"kind":   "Pod",
+			"status": map[string]interface{}{"phase": "Pending"},
+		}, u)
+
+		dst := &TopLevelObj{
+			Inlined: orig.Inlined,
+			Spec:    map[string]string{"a": "1"},
+			Status:  map[string]string{"phase": "Pending", "stale": "true"},
+		}
+		u["status"] = map[string]interface{}{"phase": "Running"}
+		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidationTopLevel(u, dst, true, topKeys))
+		assert.Equal(t, "Pod", dst.Kind)
+		assert.Equal(t, map[string]string{"a": "1"}, dst.Spec)
+		assert.Equal(t, map[string]string{"phase": "Running"}, dst.Status)
+	})
 }
 
 type OmitemptyNameField struct {
@@ -1135,21 +1170,14 @@ func TestInline(t *testing.T) {
 		{
 			name: "named-zero",
 			obj:  &InlineTestNamed{},
-			expect: func() map[string]any {
-				m := map[string]any{
-					"NoTag":              map[string]any{"data0": int64(0)},
-					"nameTagEmbedded":    map[string]any{"data1": int64(0)},
-					"NoNameTag":          map[string]any{"data2": int64(0)},
-					"NoNameTagInline":    map[string]any{"data3": int64(0)},
-					"NoNameTagOmitempty": map[string]any{"data4": int64(0)},
-				}
-				if stdlibSupportsEmbedTag {
-					m["data5"] = int64(0)
-				} else {
-					m["NoNameTagEmbed"] = map[string]any{"data5": int64(0)}
-				}
-				return m
-			}(),
+			expect: map[string]any{
+				"NoTag":              map[string]any{"data0": int64(0)},
+				"nameTagEmbedded":    map[string]any{"data1": int64(0)},
+				"NoNameTag":          map[string]any{"data2": int64(0)},
+				"NoNameTagInline":    map[string]any{"data3": int64(0)},
+				"NoNameTagOmitempty": map[string]any{"data4": int64(0)},
+				"data5":              int64(0),
+			},
 		},
 		{
 			name: "named-set",
@@ -1161,21 +1189,14 @@ func TestInline(t *testing.T) {
 				NoNameTagOmitempty: NoNameTagOmitempty{Data4: 14},
 				NoNameTagEmbed:     NoNameTagEmbed{Data5: 15},
 			},
-			expect: func() map[string]any {
-				m := map[string]any{
-					"NoTag":              map[string]any{"data0": int64(10)},
-					"nameTagEmbedded":    map[string]any{"data1": int64(11)},
-					"NoNameTag":          map[string]any{"data2": int64(12)},
-					"NoNameTagInline":    map[string]any{"data3": int64(13)},
-					"NoNameTagOmitempty": map[string]any{"data4": int64(14)},
-				}
-				if stdlibSupportsEmbedTag {
-					m["data5"] = int64(15)
-				} else {
-					m["NoNameTagEmbed"] = map[string]any{"data5": int64(15)}
-				}
-				return m
-			}(),
+			expect: map[string]any{
+				"NoTag":              map[string]any{"data0": int64(10)},
+				"nameTagEmbedded":    map[string]any{"data1": int64(11)},
+				"NoNameTag":          map[string]any{"data2": int64(12)},
+				"NoNameTagInline":    map[string]any{"data3": int64(13)},
+				"NoNameTagOmitempty": map[string]any{"data4": int64(14)},
+				"data5":              int64(15),
+			},
 		},
 	}
 	for _, tc := range testcases {

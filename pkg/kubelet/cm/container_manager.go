@@ -43,6 +43,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
 	"k8s.io/kubernetes/pkg/kubelet/status"
+	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	schedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/utils/cpuset"
 )
@@ -162,6 +163,9 @@ type ContainerManager interface {
 	// ContainerHasExclusiveCPUs returns true if the provided container in the pod has exclusive cpu
 	ContainerHasExclusiveCPUs(logger klog.Logger, pod *v1.Pod, container *v1.Container) bool
 
+	// AllocationMode implements the ResourceManager capability discovery contract.
+	AllocationMode(res v1.ResourceName) ResourceAllocationMode
+
 	// Implements the PodResources Provider API
 	podresources.CPUsProvider
 	podresources.DevicesProvider
@@ -194,12 +198,15 @@ type NodeConfig struct {
 	MemoryManagerPolicy          string
 	MemoryManagerReservedMemory  []kubeletconfig.MemoryReservation
 	MemoryReservationPolicy      kubeletconfig.MemoryReservationPolicy
+	MemoryThrottlingFactor       *float64
+	MemorySwapBehavior           kubetypes.SwapBehavior
 	PodPidsLimit                 int64
 	EnforceCPULimits             bool
 	CPUCFSQuotaPeriod            time.Duration
 	TopologyManagerPolicy        string
 	TopologyManagerPolicyOptions map[string]string
 	CgroupVersion                int
+	CgroupNsdelegate             bool
 }
 
 type NodeAllocatableConfig struct {
@@ -288,11 +295,10 @@ func containerDevicesFromResourceDeviceInstances(devs devicemanager.ResourceDevi
 
 	for resourceName, resourceDevs := range devs {
 		for devID, dev := range resourceDevs {
-			topo := dev.GetTopology()
-			if topo == nil {
-				// Some device plugin do not report the topology information.
-				// This is legal, so we report the devices anyway,
-				// let the client decide what to do.
+			nodes := dev.GetTopology().GetNodes()
+			if len(nodes) == 0 {
+				// Device plugins may omit topology or report no NUMA nodes.
+				// Report the device either way and let the client decide how to use it.
 				respDevs = append(respDevs, &podresourcesapi.ContainerDevices{
 					ResourceName: resourceName,
 					DeviceIds:    []string{devID},
@@ -300,7 +306,7 @@ func containerDevicesFromResourceDeviceInstances(devs devicemanager.ResourceDevi
 				continue
 			}
 
-			for _, node := range topo.GetNodes() {
+			for _, node := range nodes {
 				respDevs = append(respDevs, &podresourcesapi.ContainerDevices{
 					ResourceName: resourceName,
 					DeviceIds:    []string{devID},

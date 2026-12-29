@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/distribution/reference"
@@ -630,7 +631,14 @@ func (o *DebugOptions) debugByCopy(ctx context.Context, pod *corev1.Pod) (*corev
 		return nil, "", err
 	}
 	if o.Replace {
-		err := o.podClient.Pods(pod.Namespace).Delete(ctx, pod.Name, *metav1.NewDeleteOptions(0))
+		// Use the default grace period of the Pod, so it is not removed before its
+		// containers are stopped. When the Pod was read from the server, only
+		// delete it if it is still the same Pod that was copied.
+		deleteOptions := metav1.DeleteOptions{}
+		if len(pod.UID) > 0 {
+			deleteOptions.Preconditions = metav1.NewUIDPreconditions(string(pod.UID))
+		}
+		err := o.podClient.Pods(pod.Namespace).Delete(ctx, pod.Name, deleteOptions)
 		if err != nil {
 			return nil, "", err
 		}
@@ -644,7 +652,7 @@ func (o *DebugOptions) displayWarning(container *corev1.Container, pod *corev1.P
 		return
 	}
 
-	if pod.Spec.SecurityContext.RunAsUser == nil || *pod.Spec.SecurityContext.RunAsUser == 0 {
+	if pod.Spec.SecurityContext == nil || pod.Spec.SecurityContext.RunAsUser == nil || *pod.Spec.SecurityContext.RunAsUser == 0 {
 		return
 	}
 
@@ -801,6 +809,14 @@ func (o *DebugOptions) generatePodCopyWithDebugContainer(pod *corev1.Pod) (*core
 		}
 		if len(override) > 0 {
 			copied.Spec.Containers[i].Image = override
+		}
+	}
+	for n := range o.SetImages {
+		if n == "*" {
+			continue
+		}
+		if !slices.ContainsFunc(copied.Spec.Containers, func(c corev1.Container) bool { return c.Name == n }) {
+			return nil, "", fmt.Errorf("unable to find container named %q", n)
 		}
 	}
 

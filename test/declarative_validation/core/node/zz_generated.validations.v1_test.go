@@ -41,10 +41,15 @@ func init() {
 			},
 			"metadata.generation": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueInvalid", Origin: "monotonic"},
+				{ErrorType: "FieldValueInvalid", Origin: "update"},
 			},
 			"metadata.managedFields[*].operation": {
 				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
+			},
+			"metadata.namespace": {
+				{ErrorType: "FieldValueInvalid", Origin: "immutable"},
 			},
 			"metadata.ownerReferences[*].apiVersion": {
 				{ErrorType: "FieldValueRequired"},
@@ -60,6 +65,19 @@ func init() {
 			},
 			"metadata.uid": {
 				{ErrorType: "FieldValueInvalid", Origin: "immutable"},
+			},
+			"spec.podCIDRs": {
+				{ErrorType: "FieldValueInvalid", Origin: "update"},
+			},
+			"spec.podPreemptionPolicy": {
+				{ErrorType: "FieldValueForbidden"},
+			},
+			"spec.podPreemptionPolicy.disableResizePreemption": {
+				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
+			},
+			"spec.podPreemptionPolicy.disableResizePreemption[*]": {
+				{ErrorType: "FieldValueDuplicate"},
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 			},
 			"spec.providerID": {
 				{ErrorType: "FieldValueInvalid", Origin: "update"},

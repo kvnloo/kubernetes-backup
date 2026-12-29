@@ -153,7 +153,6 @@ func (p *criStatsProvider) makeWinContainerStats(
 		result.Memory.WorkingSetBytes = ptr.To[uint64](0)
 		result.Memory.AvailableBytes = ptr.To[uint64](0)
 		result.Memory.PageFaults = ptr.To[uint64](0)
-		result.Memory.UsageBytes = ptr.To[uint64](0)
 	}
 	if stats.WritableLayer != nil {
 		result.Rootfs.Time = metav1.NewTime(time.Unix(0, stats.WritableLayer.Timestamp))
@@ -260,17 +259,25 @@ func addCRIPodNetworkStats(ps *statsapi.PodStats, criPodStat *runtimeapi.PodSand
 	}
 	criNetwork := criPodStat.Windows.Network
 	iStats := statsapi.NetworkStats{
-		Time:           metav1.NewTime(time.Unix(0, criNetwork.Timestamp)),
-		InterfaceStats: criInterfaceToWinSummary(criNetwork.DefaultInterface),
-		Interfaces:     make([]statsapi.InterfaceStats, 0, len(criNetwork.Interfaces)),
+		Time:       metav1.NewTime(time.Unix(0, criNetwork.Timestamp)),
+		Interfaces: make([]statsapi.InterfaceStats, 0, len(criNetwork.Interfaces)),
+	}
+	if criNetwork.DefaultInterface != nil {
+		iStats.InterfaceStats = criInterfaceToWinSummary(criNetwork.DefaultInterface)
 	}
 	for _, iface := range criNetwork.Interfaces {
+		if iface == nil {
+			continue
+		}
 		iStats.Interfaces = append(iStats.Interfaces, criInterfaceToWinSummary(iface))
 	}
 	ps.Network = &iStats
 }
 
 func criInterfaceToWinSummary(criIface *runtimeapi.WindowsNetworkInterfaceUsage) statsapi.InterfaceStats {
+	if criIface == nil {
+		return statsapi.InterfaceStats{}
+	}
 	return statsapi.InterfaceStats{
 		Name:    criIface.Name,
 		RxBytes: valueOfUInt64Value(criIface.RxBytes),
@@ -323,6 +330,7 @@ func (p *criStatsProvider) makeWinContainerCPUAndMemoryStats(
 	if stats.Memory != nil {
 		result.Memory = &statsapi.MemoryStats{
 			Time:            metav1.NewTime(time.Unix(0, stats.Memory.Timestamp)),
+			UsageBytes:      valueOfUInt64Value(stats.Memory.CommitMemoryBytes),
 			WorkingSetBytes: ptr.To(stats.Memory.WorkingSetBytes.GetValue()),
 			AvailableBytes:  ptr.To(stats.Memory.AvailableBytes.GetValue()),
 			PageFaults:      ptr.To(stats.Memory.PageFaults.GetValue()),
