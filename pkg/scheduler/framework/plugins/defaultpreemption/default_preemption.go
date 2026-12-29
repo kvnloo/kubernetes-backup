@@ -20,25 +20,34 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 
 	v1 "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	resourcehelper "k8s.io/component-helpers/resource"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/klog/v2"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config/validation"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/kubernetes/pkg/scheduler/framework/preemption"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 )
 
-// Name of the plugin used in the plugin registry and configurations.
-const Name = names.DefaultPreemption
+const (
+	// Name of the plugin used in the plugin registry and configurations.
+	Name = names.DefaultPreemption
+
+	// reserveStateKey is the key in CycleState to DefaultPreemption data recorded in Reserve.
+	reserveStateKey = "Reserve" + Name
+)
 
 // IsEligiblePodFunc is a function which may be assigned to the DefaultPreemption plugin.
 // This may implement rules/filtering around preemption eligibility, which is in addition to
@@ -61,16 +70,23 @@ type IsEligiblePodFunc func(nodeInfo fwk.NodeInfo, victim preemption.Victim, pre
 // as affinity between pods that are eligible to preempt each other isn't recommended.
 type MoreImportantVictimFunc func(victim1, victim2 preemption.Victim) bool
 
+type podGroupEvaluator interface {
+	Preempt(ctx context.Context, pgInfo fwk.PodGroupInfo, podGroupSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status)
+}
+
 // DefaultPreemption is a PostFilter plugin implements the preemption logic.
 type DefaultPreemption struct {
 	fh   fwk.Handle
 	fts  feature.Features
 	args config.DefaultPreemptionArgs
 
-	Executor          *preemption.Executor
+	Executor          fwk.PreemptionExecutor
 	Evaluator         *preemption.Evaluator
 	pgLister          fwk.PodGroupLister
-	podGroupEvaluator *preemption.PodGroupEvaluator
+	podGroupEvaluator podGroupEvaluator
+	// rankInvalidator is told when condemning or reprieving victims changes what RankNodes
+	// would return. It is nil when the handle doesn't track node ranks.
+	rankInvalidator framework.NodeRankInvalidator
 
 	// IsEligiblePod returns whether a victim (individual pod/pod group) is allowed to be preempted by a preemptor pod.
 	// This filtering is in addition to the internal requirement that the victim pod have lower
@@ -91,14 +107,31 @@ type DefaultPreemption struct {
 
 var _ fwk.PostFilterPlugin = &DefaultPreemption{}
 var _ fwk.PreEnqueuePlugin = &DefaultPreemption{}
+var _ fwk.PodGroupPostFilterPlugin = &DefaultPreemption{}
+var _ framework.RankNodesPlugin = &DefaultPreemption{}
+var _ fwk.ReservePlugin = &DefaultPreemption{}
+var _ fwk.RelevancePlugin = &DefaultPreemption{}
+var _ fwk.SignPlugin = &DefaultPreemption{}
 
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *DefaultPreemption) Name() string {
 	return Name
 }
 
+// SignPod implements fwk.SignPlugin for RankNodes. Node ranks depend on
+// PodGroupPreemptionState rather than individual preemptor pod attributes.
+func (pl *DefaultPreemption) SignPod(_ context.Context, _ *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	return nil, nil
+}
+
+// IsRelevantForPodResize returns true to indicate that DefaultPreemption is relevant for pod resizes,
+// as it evaluates and executes preemption on the pod's node to make room for the deferred resize.
+func (pl *DefaultPreemption) IsRelevantForPodResize() bool {
+	return true
+}
+
 // New initializes a new plugin and returns it. The plugin type is retained to allow modification.
-func New(_ context.Context, dpArgs runtime.Object, fh fwk.Handle, fts feature.Features) (*DefaultPreemption, error) {
+func New(ctx context.Context, dpArgs runtime.Object, fh fwk.Handle, fts feature.Features) (*DefaultPreemption, error) {
 	args, ok := dpArgs.(*config.DefaultPreemptionArgs)
 	if !ok {
 		return nil, fmt.Errorf("got args of type %T, want *DefaultPreemptionArgs", dpArgs)
@@ -108,16 +141,20 @@ func New(_ context.Context, dpArgs runtime.Object, fh fwk.Handle, fts feature.Fe
 	}
 
 	pl := DefaultPreemption{
-		fh:   fh,
-		fts:  fts,
-		args: *args,
+		fh:       fh,
+		fts:      fts,
+		args:     *args,
+		Executor: fh.PreemptionManager().Executor(),
 	}
-	pl.Executor = preemption.NewExecutor(fh, fts)
-	pl.Evaluator = preemption.NewEvaluator(Name, fh, &pl, pl.Executor)
+	pl.Evaluator = preemption.NewEvaluator(Name, fh, &pl, pl.fts)
 
 	if pl.fts.EnableGenericWorkload {
 		pl.pgLister = fh.PodGroupManager().PodGroups()
-		pl.podGroupEvaluator = preemption.NewPodGroupEvaluator(fh, pl.Executor, pl.fts.EnablePodGroupPreemptionPolicy)
+		pl.podGroupEvaluator = preemption.NewPodGroupEvaluator(fh)
+		var ok bool
+		if pl.rankInvalidator, ok = fh.(framework.NodeRankInvalidator); !ok {
+			klog.FromContext(ctx).Info("The framework handle doesn't implement NodeRankInvalidator, so changed node ranks can't be reported to it. Opportunistic batching may reuse outdated ranks in PodGroupPostFilter", "plugin", Name)
+		}
 	}
 
 	// Default behavior: No additional filtering, beyond the internal requirement that the victim
@@ -128,12 +165,10 @@ func New(_ context.Context, dpArgs runtime.Object, fh fwk.Handle, fts feature.Fe
 
 	// Default behavior, defines the order for victims sorting. The order is:
 	// 1. Higher Priority.
-	// 2. If GenericWorkload is enabled: PodGroup > Individual Pod.
+	// 2. Workload Type: CompositePodGroup > PodGroup > Individual Pod.
 	// 3. For individual Pods: Older StartTime (longer runtime).
-	// 4. For PodGroups: Larger Group Size, then Older StartTime.
-	pl.MoreImportantVictim = func(vi1, vi2 preemption.Victim) bool {
-		return preemption.MoreImportantVictim(vi1, vi2, pl.fts.EnableGenericWorkload)
-	}
+	// 4. For Group types: Larger Group Size, then Older StartTime.
+	pl.MoreImportantVictim = preemption.MoreImportantVictim
 
 	return &pl, nil
 }
@@ -141,14 +176,12 @@ func New(_ context.Context, dpArgs runtime.Object, fh fwk.Handle, fts feature.Fe
 // PostFilter invoked at the postFilter extension point.
 func (pl *DefaultPreemption) PostFilter(ctx context.Context, state fwk.CycleState, pod *v1.Pod, m fwk.NodeToStatusReader) (*fwk.PostFilterResult, *fwk.Status) {
 	defer func() {
-		metrics.PreemptionAttempts.Inc()
+		if pl.fts.EnableInPlacePodVerticalScalingSchedulerPreemption && resourcehelper.IsPodResizeDeferred(pod) {
+			metrics.ResizePreemptionAttempts.Inc()
+		} else {
+			metrics.PreemptionAttempts.Inc()
+		}
 	}()
-
-	if pod.Spec.SchedulingGroup != nil && pl.fts.EnableGenericWorkload {
-		// When GenericWorkload is enabled, the default preemption logic needs to be disabled for pod group scheduling to avoid performing preemption in pod by pod cycle
-		// of pod group scheduling. Instead the WAP will be called to perform preemption for the entire pod group.
-		return nil, fwk.NewStatus(fwk.Unschedulable, "preemption: not eligible due to workload aware preemption enabled")
-	}
 
 	result, status := pl.Evaluator.Preempt(ctx, state, pod, m)
 	msg := status.Message()
@@ -162,14 +195,30 @@ func (pl *DefaultPreemption) PreEnqueue(ctx context.Context, p *v1.Pod) *fwk.Sta
 	if !pl.fts.EnableAsyncPreemption {
 		return nil
 	}
-	if p.Spec.SchedulingGroup != nil && pl.fts.EnableGenericWorkload {
-		pg, err := pl.pgLister.Get(p.Namespace, *p.Spec.SchedulingGroup.PodGroupName)
-		// If the pg is not found do not block the pod. It's not a default preemption responsibility
-		// to block pods from pod group without pg from entering the queue.
-		if err != nil {
-			return nil
+	// A deferred resize preempts as an individual pod (see PriorityQueue.isPodGroupMember),
+	// so its preemption is tracked under the pod's UID, not the group's.
+	isResize := pl.fts.EnableInPlacePodVerticalScalingSchedulerPreemption && resourcehelper.IsPodResizeDeferred(p)
+	if p.Spec.SchedulingGroup != nil && pl.fts.EnableGenericWorkload && !isResize {
+		var rootUID types.UID
+		if !pl.fts.EnableCompositePodGroup {
+			pg, err := pl.pgLister.Get(p.Namespace, *p.Spec.SchedulingGroup.PodGroupName)
+			// If the pg is not found do not block the pod. It's not a default preemption responsibility
+			// to block pods from pod group without pg from entering the queue.
+			if err != nil {
+				return nil
+			}
+			rootUID = pg.GetUID()
+		} else {
+			// If the root group cannot be resolved, do not block the pod. It's not a default preemption responsibility
+			// to block pods from a pod group whose root group is missing from entering the queue.
+			podGroupKey := fwk.PodGroupKey(p.Namespace, *p.Spec.SchedulingGroup.PodGroupName)
+			root, err := pl.fh.PodGroupManager().FindRootGroup(podGroupKey)
+			if err != nil || root == nil {
+				return nil
+			}
+			rootUID = root.GetUID()
 		}
-		if pl.Executor.IsPodGroupRunningPreemption(pg.GetUID()) {
+		if pl.Executor.IsPodGroupRunningPreemption(rootUID) {
 			return fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "waiting for the preemption for this pod group to be finished")
 		}
 		return nil
@@ -234,7 +283,7 @@ func (pl *DefaultPreemption) GetOffsetAndNumCandidates(numNodes int32) (int32, i
 
 // This function is not applicable for out-of-tree preemption plugins that exercise
 // different preemption candidates on the same nominated node.
-func (pl *DefaultPreemption) CandidatesToVictimsMap(candidates []preemption.Candidate) map[string]*extenderv1.Victims {
+func (pl *DefaultPreemption) CandidatesToVictimsMap(candidates []fwk.PreemptionCandidate) map[string]*extenderv1.Victims {
 	m := make(map[string]*extenderv1.Victims, len(candidates))
 	for _, c := range candidates {
 		m[c.Name()] = c.Victims()
@@ -313,6 +362,9 @@ func (pl *DefaultPreemption) SelectVictimsOnNode(
 
 	// No preemption victims found for incoming preemptor, and so we don't need to evaluate the node again since its state didn't change.
 	if len(potentialVictims) == 0 {
+		if pl.fts.EnableInPlacePodVerticalScalingSchedulerPreemption && resourcehelper.IsPodResizeDeferred(preemptor) {
+			return nil, 0, fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "No preemption victims found for pod resize")
+		}
 		return nil, 0, fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "No preemption victims found for incoming pod")
 	}
 
@@ -412,31 +464,53 @@ func (pl *DefaultPreemption) SelectVictimsOnNode(
 // There're several reasons:
 //  1. The pod has a preemptionPolicy of Never.
 //  2. The pod has already preempted other pods and the victims are in their graceful termination period.
-//     Currently we check the node that is nominated for this pod, and as long as there are
-//     terminating pods on this node, we don't attempt to preempt more pods.
-func (pl *DefaultPreemption) PodEligibleToPreemptOthers(_ context.Context, pod *v1.Pod, nominatedNodeStatus *fwk.Status) (bool, string) {
+//     Currently we check the node that is nominated for this pod (or the assigned node for a deferred
+//     in-place resize pod), and as long as there are terminating pods on this node, we don't attempt to
+//     preempt more pods.
+//  3. A plugin implementing framework.VictimExtensions reports that resources freed by
+//     an earlier preemption are still being reclaimed.
+func (pl *DefaultPreemption) PodEligibleToPreemptOthers(ctx context.Context, pod *v1.Pod, nominatedNodeStatus *fwk.Status) (bool, string) {
 	if pod.Spec.PreemptionPolicy != nil && *pod.Spec.PreemptionPolicy == v1.PreemptNever {
 		return false, "not eligible due to preemptionPolicy=Never."
 	}
 
 	nodeInfos := pl.fh.MutableSnapshotSharedLister().NodeInfos()
-	nomNodeName := pod.Status.NominatedNodeName
-	if len(nomNodeName) > 0 {
+	nomNodeName := preemption.NominatedNodeName(pl.fh, pod)
+	isResize := pl.fts.EnableInPlacePodVerticalScalingSchedulerPreemption && len(pod.Spec.NodeName) > 0 && resourcehelper.IsPodResizeDeferred(pod)
+	targetNodeName := nomNodeName
+	if isResize {
+		// Deferred resize pods are already bound to a node. Check their assigned node (even if a
+		// stale NominatedNodeName remains) so they do not trigger another round of preemption while
+		// previously preempted victims on that node are still terminating.
+		targetNodeName = pod.Spec.NodeName
+	} else if len(nomNodeName) > 0 {
 		// If the pod's nominated node is considered as UnschedulableAndUnresolvable by the filters,
 		// then the pod should be considered for preempting again.
 		if nominatedNodeStatus.Code() == fwk.UnschedulableAndUnresolvable {
 			return true, ""
 		}
+	}
 
-		if nodeInfo, _ := nodeInfos.Get(nomNodeName); nodeInfo != nil {
+	if len(targetNodeName) > 0 {
+		if nodeInfo, _ := nodeInfos.Get(targetNodeName); nodeInfo != nil {
 			for _, p := range nodeInfo.GetPods() {
-				victim := preemption.NewPodVictim(p, pl.pgLister)
-
+				victim := preemption.NewPodVictim(p)
 				if pl.isPreemptionAllowed(nodeInfo, victim, pod) && preemption.PodTerminatingByPreemption(p.GetPod()) {
+					if isResize {
+						return false, "not eligible due to a terminating pod on the assigned node."
+					}
 					// There is a terminating pod on the nominated node.
 					return false, "not eligible due to a terminating pod on the nominated node."
 				}
 			}
+		}
+	}
+
+	// VictimExtensions also runs with an empty nomNodeName because plugins can
+	// track pending resource release that is not tied to a single node.
+	if runner, ok := pl.fh.(framework.VictimExtensionsRunner); ok {
+		if eligible, reason := runner.RunVictimExtensionsPodEligibleToPreempt(ctx, pod, nomNodeName); !eligible {
+			return false, reason
 		}
 	}
 	return true, ""
@@ -469,12 +543,10 @@ func (pl *DefaultPreemption) isPreemptionAllowedAcrossAllVictimNodes(victim *pre
 }
 
 // PodGroupPostFilter runs a default preemption for the pod group.
-func (pl *DefaultPreemption) PodGroupPostFilter(ctx context.Context, state fwk.PodGroupCycleState, pgInfo fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (postFilterResult *fwk.PodGroupPostFilterResult, status *fwk.Status) {
-	pg := pgInfo.GetPodGroup()
-
-	if pg.Spec.SchedulingConstraints != nil && len(pg.Spec.SchedulingConstraints.Topology) > 0 {
-		return nil, fwk.NewStatus(fwk.Unschedulable, "pod group preemption: not supported with topology constraints")
-	}
+func (pl *DefaultPreemption) PodGroupPostFilter(ctx context.Context, _ fwk.PodGroupCycleState, pgInfo fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (postFilterResult *fwk.PodGroupPostFilterResult, status *fwk.Status) {
+	defer func() {
+		metrics.WorkloadPreemptionAttempts.WithLabelValues(metrics.EntityTypeToLabel(pgInfo.GetType()), status.Code().String()).Inc()
+	}()
 
 	mutableLister := pl.fh.MutableSnapshotSharedLister()
 	err := mutableLister.StartMutations()
@@ -487,10 +559,154 @@ func (pl *DefaultPreemption) PodGroupPostFilter(ctx context.Context, state fwk.P
 		}
 	}()
 
-	res, status := pl.podGroupEvaluator.Preempt(ctx, pg, pgInfo.GetUnscheduledPods(), pgSchedulingFunc)
+	res, status := pl.podGroupEvaluator.Preempt(ctx, pgInfo, pgSchedulingFunc)
 	msg := status.Message()
 	if len(msg) > 0 {
 		return res, fwk.NewStatus(status.Code(), "pod group preemption: "+msg)
 	}
 	return res, status
+}
+
+// reserveState tracks victims condemned by a specific pod during Reserve.
+type reserveState struct {
+	// condemnedByPod records only the delta victims newly condemned by this pod,
+	// so Unreserve rolls back only this pod's condemnations without disturbing
+	// victims condemned by earlier pods in the PodGroup.
+	condemnedByPod []fwk.PreemptionVictim
+}
+
+func (s *reserveState) Clone() fwk.StateData {
+	return s
+}
+
+// RankNodes orders candidate nodes by preemption cost during Workload-Aware Preemption scheduling cycles.
+// It assigns Rank 0 to nodes that require zero new preemptions (either naturally free capacity
+// or space freed up by already-condemned victims) and ranks remaining nodes starting from 1 by victim cost.
+// When cycleState has no PodGroupPreemptionState or nodes is empty, it returns (nil, fwk.NewStatus(fwk.Skip)).
+func (pl *DefaultPreemption) RankNodes(ctx context.Context, cycleState fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]framework.NodeWithRank, *fwk.Status) {
+	preemptionState, err := preemption.GetPodGroupPreemptionState(cycleState)
+	if err != nil {
+		return nil, fwk.AsStatus(err)
+	}
+	if preemptionState == nil || len(nodes) == 0 {
+		return nil, fwk.NewStatus(fwk.Skip)
+	}
+
+	type nodeVictimEval struct {
+		nodeInfo fwk.NodeInfo
+		victims  []fwk.PreemptionVictim
+	}
+	rankedNodes := make([]framework.NodeWithRank, 0, len(nodes))
+	evals := make([]nodeVictimEval, 0, len(nodes))
+	for _, nodeInfo := range nodes {
+		victims := pl.computeDeltaVictimsOnNode(nodeInfo.Node().Name, preemptionState)
+		if len(victims) == 0 {
+			rankedNodes = append(rankedNodes, framework.NodeWithRank{
+				NodeInfo: nodeInfo,
+				Rank:     0,
+			})
+			continue
+		}
+		evals = append(evals, nodeVictimEval{
+			nodeInfo: nodeInfo,
+			victims:  victims,
+		})
+	}
+
+	preemptionManager := pl.fh.PreemptionManager()
+	slices.SortStableFunc(evals, func(a, b nodeVictimEval) int {
+		return preemptionManager.CompareVictimSets(ctx, a.victims, b.victims)
+	})
+
+	rank := 0
+	for i := range evals {
+		if i == 0 || preemptionManager.CompareVictimSets(ctx, evals[i-1].victims, evals[i].victims) != 0 {
+			rank++
+		}
+		rankedNodes = append(rankedNodes, framework.NodeWithRank{
+			NodeInfo: evals[i].nodeInfo,
+			Rank:     rank,
+		})
+	}
+
+	return rankedNodes, nil
+}
+
+// Reserve records newly condemned victims when a pod in a PodGroup is tentatively assumed on nodeName.
+func (pl *DefaultPreemption) Reserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
+	preemptionState, err := preemption.GetPodGroupPreemptionState(state)
+	if err != nil {
+		return fwk.AsStatus(err)
+	}
+	if preemptionState == nil {
+		return nil
+	}
+	if victims := pl.computeDeltaVictimsOnNode(nodeName, preemptionState); len(victims) > 0 {
+		state.Write(reserveStateKey, &reserveState{condemnedByPod: victims})
+		preemptionState.AddCondemned(victims)
+		// Condemning a victim changes the preemption cost, and with it the rank, of every node
+		// it has pods on. Only a change of other nodes than nodeName has to be reported.
+		if pl.rankInvalidator != nil && hasPodsOnOtherNodes(victims, nodeName) {
+			pl.rankInvalidator.InvalidateNodeRanks()
+		}
+	}
+	return nil
+}
+
+// Unreserve rolls back condemned victims recorded by Reserve if the pod assumption is reverted.
+func (pl *DefaultPreemption) Unreserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) {
+	preemptionState, err := preemption.GetPodGroupPreemptionState(state)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "Failed to read PodGroupPreemptionState from cycleState", "pod", klog.KObj(pod), "node", nodeName)
+		return
+	}
+	if preemptionState == nil {
+		return
+	}
+	c, err := state.Read(reserveStateKey)
+	if err != nil {
+		return
+	}
+	s, ok := c.(*reserveState)
+	if !ok {
+		return
+	}
+	if len(s.condemnedByPod) > 0 {
+		preemptionState.RemoveCondemned(s.condemnedByPod)
+		s.condemnedByPod = nil
+		// Unlike Reserve, Unreserve isn't limited to the pod that was scheduled last,
+		// so a change of the rank of nodeName has to be reported as well.
+		if pl.rankInvalidator != nil {
+			pl.rankInvalidator.InvalidateNodeRanks()
+		}
+	}
+}
+
+// hasPodsOnOtherNodes tells whether any of the victims has a pod on a node other than nodeName,
+// which takes a PodGroup or CompositePodGroup victim.
+func hasPodsOnOtherNodes(victims []fwk.PreemptionVictim, nodeName string) bool {
+	for _, v := range victims {
+		for _, pi := range v.Pods() {
+			if pi.GetPod().Spec.NodeName != nodeName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// computeDeltaVictimsOnNode returns the surviving victims on nodeName that would be
+// newly condemned if a preemptor pod is placed on it, sorted from least to most preferred for preemption.
+//
+// TODO(#142718): Currently, this returns all surviving victims on nodeName without checking
+// whether the preemptor pod already fits alongside some or all of them (because all potential
+// victims in the domain were removed from the snapshot before running the inner scheduling cycle).
+// While selectVictimsOnDomain still reprieves unnecessary victims after the inner cycle finishes,
+// returning all surviving victims here can overestimate a partially occupied node's victim cost
+// during RankNodes and Reserve. In a follow-up, we should greedily reprieve surviving
+// victims on nodeName from least to most preferred for preemption (re-adding each victim to a cloned NodeInfo
+// and running Filter plugins via RunFilterPluginsWithNominatedPods) and return only the minimal
+// subset of surviving victims whose removal is actually required for the preemptor pod to fit.
+func (pl *DefaultPreemption) computeDeltaVictimsOnNode(nodeName string, preemptionState *preemption.PodGroupPreemptionState) []fwk.PreemptionVictim {
+	return preemptionState.SurvivingVictimsOnNode(nodeName)
 }

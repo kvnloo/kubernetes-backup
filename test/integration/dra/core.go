@@ -36,8 +36,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/ktesting"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-base/metrics/testutil"
@@ -49,47 +51,121 @@ import (
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	"k8s.io/kubernetes/test/integration/util"
-	"k8s.io/kubernetes/test/utils/client-go/ktesting"
 	"k8s.io/utils/ptr"
 )
 
 // testPod creates a pod with a resource claim reference and then checks
-// whether that field is or isn't getting dropped.
-func testPod(tCtx ktesting.TContext, draEnabled bool) {
+// whether that field is stored in pod spec.
+func testPod(tCtx ktesting.TContext) {
 	tCtx.Parallel()
 	namespace := createTestNamespace(tCtx, nil)
 	podWithClaimName := podWithClaimName.DeepCopy()
 	podWithClaimName.Namespace = namespace
 	pod, err := tCtx.Client().CoreV1().Pods(namespace).Create(tCtx, podWithClaimName, metav1.CreateOptions{FieldValidation: "Strict"})
 	tCtx.ExpectNoError(err, "create pod")
-	if draEnabled {
-		assert.NotEmpty(tCtx, pod.Spec.ResourceClaims, "should store resource claims in pod spec")
-	} else {
-		assert.Empty(tCtx, pod.Spec.ResourceClaims, "should drop resource claims from pod spec")
-	}
+	assert.NotEmpty(tCtx, pod.Spec.ResourceClaims, "should store resource claims in pod spec")
 }
 
-// testAPIDisabled checks that the resource.k8s.io API is disabled.
-func testAPIDisabled(tCtx ktesting.TContext) {
+// testResourceSliceFieldSelectors verifies that all supported ResourceSlice
+// field selectors return the same objects through all served API versions.
+func testResourceSliceFieldSelectors(tCtx ktesting.TContext) {
 	tCtx.Parallel()
-	_, err := tCtx.Client().ResourceV1().ResourceClaims(claim.Namespace).Create(tCtx, claim, metav1.CreateOptions{FieldValidation: "Strict"})
-	if !apierrors.IsNotFound(err) {
-		tCtx.Fatalf("expected 'resource not found' error, got %v", err)
-	}
-}
 
-// testConvert creates a claim using a one API version and reads it with another.
-func testConvert(tCtx ktesting.TContext) {
-	tCtx.Parallel()
-	namespace := createTestNamespace(tCtx, nil)
-	claim := claim.DeepCopy()
-	claim.Namespace = namespace
-	claim, err := tCtx.Client().ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{FieldValidation: "Strict"})
-	tCtx.ExpectNoError(err, "create claim")
-	claimBeta2, err := tCtx.Client().ResourceV1beta2().ResourceClaims(namespace).Get(tCtx, claim.Name, metav1.GetOptions{})
-	tCtx.ExpectNoError(err, "get claim")
-	// We could check more fields, but there are unit tests which cover this better.
-	assert.Equal(tCtx, claim.Name, claimBeta2.Name, "claim name")
+	type resourceSliceTestCase struct {
+		driverField   string
+		nodeNameField string
+		poolNameField string
+		list          func(ktesting.TContext, metav1.ListOptions) (runtime.Object, error)
+	}
+	testCases := map[string]resourceSliceTestCase{
+		"v1": {
+			driverField:   resourceapi.ResourceSliceSelectorDriver,
+			nodeNameField: resourceapi.ResourceSliceSelectorNodeName,
+			poolNameField: resourceapi.ResourceSliceSelectorPoolName,
+			list: func(tCtx ktesting.TContext, options metav1.ListOptions) (runtime.Object, error) {
+				return tCtx.Client().ResourceV1().ResourceSlices().List(tCtx, options)
+			},
+		},
+	}
+
+	for testName, testCase := range testCases {
+		tCtx.Run(testName, func(tCtx ktesting.TContext) {
+			namespace := createTestNamespace(tCtx, nil)
+			driverName := namespace + ".example.com"
+			nodeName := namespace + "-node"
+			poolName := namespace + "-pool"
+			metadataSliceName := namespace + "-metadata"
+			driverSliceName := namespace + "-driver"
+			otherDriverName := namespace + "-other.example.com"
+			otherNodeName := namespace + "-other-node"
+			otherPoolName := namespace + "-other-pool"
+
+			selectorTestCases := []struct {
+				name          string
+				driver        string
+				nodeName      string
+				poolName      string
+				fieldSelector string
+				value         string
+			}{
+				{
+					name:          metadataSliceName,
+					driver:        otherDriverName,
+					nodeName:      otherNodeName,
+					poolName:      otherPoolName,
+					fieldSelector: "metadata.name",
+					value:         metadataSliceName,
+				},
+				{
+					name:          driverSliceName,
+					driver:        driverName,
+					nodeName:      otherNodeName,
+					poolName:      otherPoolName,
+					fieldSelector: testCase.driverField,
+					value:         driverName,
+				},
+				{
+					name:          nodeName,
+					driver:        otherDriverName,
+					nodeName:      nodeName,
+					poolName:      otherPoolName,
+					fieldSelector: testCase.nodeNameField,
+					value:         nodeName,
+				},
+				{
+					name:          poolName,
+					driver:        otherDriverName,
+					nodeName:      otherNodeName,
+					poolName:      poolName,
+					fieldSelector: testCase.poolNameField,
+					value:         poolName,
+				},
+			}
+			for _, selectorTestCase := range selectorTestCases {
+				createSlice(tCtx, &resourceapi.ResourceSlice{
+					ObjectMeta: metav1.ObjectMeta{Name: selectorTestCase.name},
+					Spec: resourceapi.ResourceSliceSpec{
+						Driver:   selectorTestCase.driver,
+						NodeName: new(selectorTestCase.nodeName),
+						Pool: resourceapi.ResourcePool{
+							Name:               selectorTestCase.poolName,
+							ResourceSliceCount: 1,
+						},
+					},
+				})
+			}
+
+			for _, selectorTestCase := range selectorTestCases {
+				selector := selectorTestCase.fieldSelector + "=" + selectorTestCase.value
+				list, err := testCase.list(tCtx, metav1.ListOptions{FieldSelector: selector})
+				tCtx.ExpectNoError(err, "list ResourceSlices with field selector %q", selector)
+				names, err := listObjectNames(list)
+				tCtx.ExpectNoError(err, "extract ResourceSlices from list with field selector %q", selector)
+				require.Len(tCtx, names, 1, "field selector %q", selector)
+				assert.Equal(tCtx, selectorTestCase.name, names[0], "field selector %q", selector)
+			}
+		})
+	}
 }
 
 // testFilterTimeout covers the scheduler plugin's filter timeout configuration and behavior.
@@ -176,6 +252,7 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 								Name: "device-simple",
 							},
 						},
+						SkipNodeOperations: []resourceapi.SkipNodeOperation{resourceapi.SkipNodeOperationAll},
 					},
 					{
 						SharedCounters: []resourceapi.CounterSet{
@@ -211,9 +288,10 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 								Name: "gpu",
 								ConsumesCounters: []resourceapi.DeviceCounterConsumption{{
 									CounterSet: "gpu-0",
-									Counters: map[string]resourceapi.Counter{
-										"mem": {Value: resource.MustParse("1")},
+									Counters: map[string]resourceapi.CounterRequirement{
+										"mem": {Value: new(resource.MustParse("1"))},
 									},
+									CompatibilityGroups: []string{"compat-group-1", "compat-group-2"},
 								}},
 							},
 							{
@@ -246,9 +324,10 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 				Name:               poolName,
 				ResourceSliceCount: int64(len(expectedResources.Pools[poolName].Slices)),
 			},
-			AllNodes:       ptr.To(true),
-			SharedCounters: sl.SharedCounters,
-			Devices:        sl.Devices,
+			AllNodes:           new(true),
+			SharedCounters:     sl.SharedCounters,
+			Devices:            sl.Devices,
+			SkipNodeOperations: sl.SkipNodeOperations,
 		})
 	}
 
@@ -284,6 +363,20 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 						expectedSliceSpecs[i].Devices[e].BindingFailureConditions = nil
 						expectedSliceSpecs[i].Devices[e].BindsToNode = nil
 						disabledFeaturesForSlice.Insert(disabled)
+					}
+				}
+			case features.DRAOptionalNodeOperations:
+				if expectedSliceSpecs[i].SkipNodeOperations != nil {
+					expectedSliceSpecs[i].SkipNodeOperations = nil
+					disabledFeaturesForSlice.Insert(disabled)
+				}
+			case features.DRADeviceCompatibilityGroups:
+				for e := range expectedSliceSpecs[i].Devices {
+					for c := range expectedSliceSpecs[i].Devices[e].ConsumesCounters {
+						if expectedSliceSpecs[i].Devices[e].ConsumesCounters[c].CompatibilityGroups != nil {
+							expectedSliceSpecs[i].Devices[e].ConsumesCounters[c].CompatibilityGroups = nil
+							disabledFeaturesForSlice.Insert(disabled)
+						}
 					}
 				}
 			default:
@@ -337,16 +430,18 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 								}
 								return expected
 							}()...),
-							"BindingConditions":               gomega.Equal(device.BindingConditions),
-							"BindingFailureConditions":        gomega.Equal(device.BindingFailureConditions),
-							"BindsToNode":                     gomega.Equal(device.BindsToNode),
-							"NodeAllocatableResourceMappings": gomega.Equal(device.NodeAllocatableResourceMappings),
+							"BindingConditions":        gomega.Equal(device.BindingConditions),
+							"BindingFailureConditions": gomega.Equal(device.BindingFailureConditions),
+							"BindsToNode":              gomega.Equal(device.BindsToNode),
+							"NodeAllocatableResources": gomega.Equal(device.NodeAllocatableResources),
 						}))
 					}
 					return expected
 				}()...),
 				"PerDeviceNodeSelection": matchPointer(spec.PerDeviceNodeSelection),
 				"SharedCounters":         gomega.Equal(spec.SharedCounters),
+				"PartitionTypeAttribute": matchPointer(spec.PartitionTypeAttribute),
+				"SkipNodeOperations":     gomega.Equal(spec.SkipNodeOperations),
 			})))
 		}
 		return expectedSlices
@@ -424,7 +519,12 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 
 		controller, err := resourceslice.StartController(tCtx, opts)
 		tCtx.ExpectNoError(err, "start controller")
-		tCtx.Cleanup(controller.Stop)
+		// The controller must be stopped before tCtx gets canceled at the
+		// end of the (sub-)test, otherwise in-flight requests get aborted
+		// with a "context canceled" error which the ErrorHandler above
+		// treats as unexpected. Callers must "defer controller.Stop()"
+		// themselves instead of relying on tCtx.Cleanup, whose callbacks
+		// only run *after* automatic cancellation.
 
 		numSlices := 0
 		for _, pool := range resources.Pools {
@@ -443,6 +543,7 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 
 	runSubTest(tCtx, "create", func(tCtx ktesting.TContext) {
 		controller, getStats, expectedStats := setup(tCtx, resources)
+		defer controller.Stop()
 		tCtx.Eventually(getStats).WithTimeout(syncDelay + 5*time.Second).Should(gomega.Equal(expectedStats))
 		expectSlices(tCtx, expectedSliceSpecs)
 		tCtx.Consistently(getStats).WithTimeout(quiesencePeriod).Should(gomega.Equal(expectedStats))
@@ -473,7 +574,8 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 	}
 
 	runSubTest(tCtx, "recreate-after-delete", func(tCtx ktesting.TContext) {
-		_, getStats, expectedStats := setup(tCtx, resources)
+		controller, getStats, expectedStats := setup(tCtx, resources)
+		defer controller.Stop()
 		tCtx.Eventually(getStats).WithTimeout(syncDelay + 5*time.Second).Should(gomega.Equal(expectedStats))
 		expectSlices(tCtx, expectedSliceSpecs)
 		tCtx.Consistently(getStats).WithTimeout(quiesencePeriod).Should(gomega.Equal(expectedStats))
@@ -491,7 +593,8 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 	})
 
 	runSubTest(tCtx, "fix-after-update", func(tCtx ktesting.TContext) {
-		_, getStats, expectedStats := setup(tCtx, resources)
+		controller, getStats, expectedStats := setup(tCtx, resources)
+		defer controller.Stop()
 		tCtx.Eventually(getStats).WithTimeout(syncDelay + 5*time.Second).Should(gomega.Equal(expectedStats))
 		expectSlices(tCtx, expectedSliceSpecs)
 		tCtx.Consistently(getStats).WithTimeout(quiesencePeriod).Should(gomega.Equal(expectedStats))
@@ -550,7 +653,8 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 		}
 		slice, err := tCtx.Client().ResourceV1().ResourceSlices().Create(tCtx, slice, metav1.CreateOptions{})
 		tCtx.ExpectNoError(err, "create slice")
-		_, getStats, expectedStats := setup(tCtx, resources)
+		controller, getStats, expectedStats := setup(tCtx, resources)
+		defer controller.Stop()
 		expectedStats.NumCreates = 0
 		expectedStats.NumUpdates = 1
 		tCtx.Eventually(getStats).WithTimeout(syncDelay + 5*time.Second).Should(gomega.Equal(expectedStats))
@@ -571,8 +675,9 @@ func testPublishResourceSlices(tCtx ktesting.TContext, haveLatestAPI bool, disab
 	})
 }
 
-// testMaxResourceSlice creates ResourceSlices that are as large as possible
-// and prints some information about it.
+// testMaxResourceSlice creates ResourceSlices that are as large as possible,
+// prints some information about them and checks that they stay within the
+// object size budget documented in objects.go.
 func testMaxResourceSlice(tCtx ktesting.TContext) {
 	for name, slice := range NewMaxResourceSlices() {
 		runSubTest(tCtx, name, func(tCtx ktesting.TContext) {
@@ -590,6 +695,9 @@ func testMaxResourceSlice(tCtx ktesting.TContext) {
 				resource.NewQuantity(int64(specSize), resource.BinarySI), float64(specSize)*100/float64(totalSize),
 				klog.Format(createdSlice.ManagedFields),
 			)
+			if totalSize > maxObjectSize {
+				tCtx.Errorf("ResourceSlice is too large: %d bytes, must not exceed %d bytes", totalSize, maxObjectSize)
+			}
 			if diff := cmp.Diff(slice.Spec, createdSlice.Spec); diff != "" {
 				tCtx.Errorf("ResourceSliceSpec got modified during Create (- want, + got):\n%s", diff)
 			}
@@ -615,7 +723,6 @@ func testControllerManagerMetrics(tCtx ktesting.TContext) {
 	// Start the controller (this will run in background and stop when tCtx is cancelled)
 	var wg sync.WaitGroup
 	tCtx.Cleanup(func() {
-		tCtx.Cancel("test is done")
 		wg.Wait()
 	})
 	wg.Go(runResourceClaimController)
@@ -625,7 +732,7 @@ func testControllerManagerMetrics(tCtx ktesting.TContext) {
 
 	// Helper function to get metrics from the metric counter directly
 	getMetricValue := func(status, adminAccess string) float64 {
-		value, err := testutil.GetCounterMetricValue(resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(status, adminAccess))
+		value, err := testutil.GetCounterMetricValue(resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(status, adminAccess, "", "Pod"))
 		if err != nil {
 			// If the metric doesn't exist yet, default to 0
 			return 0

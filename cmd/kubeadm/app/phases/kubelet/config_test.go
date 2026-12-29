@@ -36,6 +36,7 @@ import (
 
 	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
 	"k8s.io/kubernetes/cmd/kubeadm/app/componentconfigs"
+	kubeadmconstants "k8s.io/kubernetes/cmd/kubeadm/app/constants"
 	configutil "k8s.io/kubernetes/cmd/kubeadm/app/util/config"
 )
 
@@ -179,6 +180,36 @@ func TestApplyKubeletConfigPatchFromFile(t *testing.T) {
 	}
 }
 
+func TestWriteConfigToDiskDoesNotMutateClusterConfiguration(t *testing.T) {
+	kubeletDir := t.TempDir()
+	if err := WriteInstanceConfigToDisk(&kubeletconfig.KubeletConfiguration{}, kubeletDir); err != nil {
+		t.Fatalf("could not write kubelet instance configuration: %v", err)
+	}
+
+	kubeletCfg := &mutatingComponentConfig{value: "cluster-wide"}
+	cfg := &kubeadmapi.ClusterConfiguration{
+		ComponentConfigs: kubeadmapi.ComponentConfigMap{
+			componentconfigs.KubeletGroup: kubeletCfg,
+		},
+	}
+
+	if err := WriteConfigToDisk(cfg, kubeletDir, "", io.Discard); err != nil {
+		t.Fatalf("could not write kubelet configuration: %v", err)
+	}
+
+	if kubeletCfg.value != "cluster-wide" {
+		t.Fatalf("expected cluster-wide configuration to remain unchanged, got %q", kubeletCfg.value)
+	}
+
+	written, err := os.ReadFile(filepath.Join(kubeletDir, kubeadmconstants.KubeletConfigurationFileName))
+	if err != nil {
+		t.Fatalf("could not read kubelet configuration: %v", err)
+	}
+	if !bytes.Contains(written, []byte("healthzBindAddress: node-specific")) {
+		t.Fatalf("expected node-specific mutation in written configuration, got:\n%s", written)
+	}
+}
+
 func TestApplyPatchesToConfig(t *testing.T) {
 	const (
 		expectedAddress = "barfoo"
@@ -223,4 +254,103 @@ func TestApplyPatchesToConfig(t *testing.T) {
 	if *newTyped.HealthzPort != expectedPort {
 		t.Fatalf("expected port: %d, got: %d", expectedPort, *newTyped.HealthzPort)
 	}
+}
+
+func TestApplyPatchesToConfigRemovesFields(t *testing.T) {
+	tests := []struct {
+		name     string
+		fileName string
+		patch    string
+	}{
+		{
+			name:     "strategic merge patch",
+			fileName: "kubeletconfiguration.yaml",
+			patch: "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\n" +
+				"healthzBindAddress: null\nhealthzPort: null\n",
+		},
+		{
+			name:     "json patch",
+			fileName: "kubeletconfiguration+json.yaml",
+			patch: "[\n" +
+				"  {\"op\": \"remove\", \"path\": \"/healthzBindAddress\"},\n" +
+				"  {\"op\": \"remove\", \"path\": \"/healthzPort\"}\n" +
+				"]\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			kc := &kubeletconfig.KubeletConfiguration{
+				HealthzBindAddress: "foobar",
+				HealthzPort:        ptr.To[int32](1234),
+			}
+			cfg := &kubeadmapi.ClusterConfiguration{
+				ComponentConfigs: kubeadmapi.ComponentConfigMap{},
+			}
+			componentconfigs.Default(cfg, &kubeadmapi.APIEndpoint{}, &kubeadmapi.NodeRegistrationOptions{})
+			cfg.ComponentConfigs[componentconfigs.KubeletGroup].Set(kc)
+			cfg.ComponentConfigs[componentconfigs.KubeletGroup].SetUserSupplied(true)
+
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tc.fileName), []byte(tc.patch), 0644); err != nil {
+				t.Fatalf("could not write patch file: %v", err)
+			}
+
+			if err := ApplyPatchesToConfig(cfg, dir); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			newTyped, ok := cfg.ComponentConfigs[componentconfigs.KubeletGroup].Get().(*kubeletconfig.KubeletConfiguration)
+			if !ok {
+				t.Fatal("could not cast kubelet config")
+			}
+			if newTyped.HealthzBindAddress != "" {
+				t.Fatalf("expected empty healthzBindAddress, got: %s", newTyped.HealthzBindAddress)
+			}
+			if newTyped.HealthzPort != nil {
+				t.Fatalf("expected nil healthzPort, got: %d", *newTyped.HealthzPort)
+			}
+			if !cfg.ComponentConfigs[componentconfigs.KubeletGroup].IsUserSupplied() {
+				t.Fatal("expected userSupplied to be preserved")
+			}
+		})
+	}
+}
+
+type mutatingComponentConfig struct {
+	value string
+}
+
+func (c *mutatingComponentConfig) DeepCopy() kubeadmapi.ComponentConfig {
+	return &mutatingComponentConfig{value: c.value}
+}
+
+func (c *mutatingComponentConfig) Marshal() ([]byte, error) {
+	return fmt.Appendf(nil, "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nhealthzBindAddress: %s\n", c.value), nil
+}
+
+func (c *mutatingComponentConfig) Unmarshal(kubeadmapi.DocumentMap) error {
+	return nil
+}
+
+func (c *mutatingComponentConfig) Default(*kubeadmapi.ClusterConfiguration, *kubeadmapi.APIEndpoint, *kubeadmapi.NodeRegistrationOptions) {
+}
+
+func (c *mutatingComponentConfig) IsUserSupplied() bool {
+	return false
+}
+
+func (c *mutatingComponentConfig) SetUserSupplied(bool) {
+}
+
+func (c *mutatingComponentConfig) Mutate() error {
+	c.value = "node-specific"
+	return nil
+}
+
+func (c *mutatingComponentConfig) Set(interface{}) {
+}
+
+func (c *mutatingComponentConfig) Get() interface{} {
+	return c
 }

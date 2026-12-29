@@ -18,9 +18,12 @@ package volumebinding
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,11 +42,11 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/component-helpers/storage/volume"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	_ "k8s.io/klog/v2/ktesting/init"
-	"k8s.io/kubernetes/pkg/controller"
 	pvtesting "k8s.io/kubernetes/pkg/controller/volume/persistentvolume/testing"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 )
@@ -139,6 +142,8 @@ type testEnv struct {
 	internalPodInformer     coreinformers.PodInformer
 	internalNodeInformer    coreinformers.NodeInformer
 	internalCSINodeInformer storageinformers.CSINodeInformer
+	internalPVInformer      coreinformers.PersistentVolumeInformer
+	internalPVCInformer     coreinformers.PersistentVolumeClaimInformer
 
 	// For CSIStorageCapacity feature testing:
 	internalCSIDriverInformer          storageinformers.CSIDriverInformer
@@ -149,22 +154,32 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 	client := &fake.Clientset{}
 	logger := klog.FromContext(ctx)
 	reactor := pvtesting.NewVolumeReactor(ctx, client, nil, nil, nil)
+
+	pvWatchStarted, pvcWatchStarted := make(chan struct{}), make(chan struct{})
+	watchStarted := map[string]func(){
+		"persistentvolumes":      sync.OnceFunc(func() { close(pvWatchStarted) }),
+		"persistentvolumeclaims": sync.OnceFunc(func() { close(pvcWatchStarted) }),
+	}
 	// TODO refactor all tests to use real watch mechanism, see #72327
 	client.AddWatchReactor("*", func(action k8stesting.Action) (handled bool, ret watch.Interface, err error) {
 		gvr := action.GetResource()
 		ns := action.GetNamespace()
-		watch, err := reactor.Watch(gvr, ns)
+		watch, err := reactor.Watch(logger, gvr, ns)
 		if err != nil {
 			return false, nil, err
 		}
+		if started, ok := watchStarted[gvr.Resource]; ok {
+			started()
+		}
 		return true, watch, nil
 	})
-	informerFactory := informers.NewSharedInformerFactory(client, controller.NoResyncPeriodFunc())
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
 
 	podInformer := informerFactory.Core().V1().Pods()
 	nodeInformer := informerFactory.Core().V1().Nodes()
 	csiNodeInformer := informerFactory.Storage().V1().CSINodes()
 	pvcInformer := informerFactory.Core().V1().PersistentVolumeClaims()
+	pvInformer := informerFactory.Core().V1().PersistentVolumes()
 	classInformer := informerFactory.Storage().V1().StorageClasses()
 	csiDriverInformer := informerFactory.Storage().V1().CSIDrivers()
 	csiStorageCapacityInformer := informerFactory.Storage().V1().CSIStorageCapacities()
@@ -180,7 +195,7 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 		nodeInformer,
 		csiNodeInformer,
 		pvcInformer,
-		informerFactory.Core().V1().PersistentVolumes(),
+		pvInformer,
 		classInformer,
 		capacityCheck,
 		10*time.Second)
@@ -189,11 +204,21 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 	}
 
 	// Wait for informers cache sync
-	informerFactory.Start(ctx.Done())
-	for v, synced := range informerFactory.WaitForCacheSync(ctx.Done()) {
+	informerFactory.StartWithContext(ctx)
+	for v, synced := range informerFactory.WaitForCacheSyncWithContext(ctx).Synced {
 		if !synced {
 			logger.Error(nil, "Error syncing informer", "informer", v)
 			os.Exit(1)
+		}
+	}
+	// Wait for the PV and PVC watches to start. The above WaitForCacheSync can return
+	// before the informers call Watch. Unlike a real apiserver, VolumeReactor does not
+	// send events for changes made before a watch started.
+	for _, started := range []chan struct{}{pvWatchStarted, pvcWatchStarted} {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatalf("PV and PVC informers did not start watching: %v", context.Cause(ctx))
 		}
 	}
 
@@ -269,6 +294,8 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 		internalPodInformer:     podInformer,
 		internalNodeInformer:    nodeInformer,
 		internalCSINodeInformer: csiNodeInformer,
+		internalPVInformer:      pvInformer,
+		internalPVCInformer:     pvcInformer,
 
 		internalCSIDriverInformer:          csiDriverInformer,
 		internalCSIStorageCapacityInformer: csiStorageCapacityInformer,
@@ -303,7 +330,7 @@ func (env *testEnv) addCSIStorageCapacities(capacities []*storagev1.CSIStorageCa
 
 func (env *testEnv) initClaims(t *testing.T, cachedPVCs []*v1.PersistentVolumeClaim, apiPVCs []*v1.PersistentVolumeClaim) {
 	for _, pvc := range cachedPVCs {
-		if err := env.internalBinder.pvcCache.store.Add(pvc); err != nil {
+		if err := env.internalPVCInformer.Informer().GetIndexer().Add(pvc); err != nil {
 			t.Fatalf("error adding PVC %s/%s to cache: %v", pvc.Namespace, pvc.Name, err)
 		}
 		if apiPVCs == nil {
@@ -317,7 +344,7 @@ func (env *testEnv) initClaims(t *testing.T, cachedPVCs []*v1.PersistentVolumeCl
 
 func (env *testEnv) initVolumes(t *testing.T, cachedPVs []*v1.PersistentVolume, apiPVs []*v1.PersistentVolume) {
 	for _, pv := range cachedPVs {
-		if err := env.internalBinder.pvCache.store.Add(pv); err != nil {
+		if err := env.internalPVInformer.Informer().GetIndexer().Add(pv); err != nil {
 			t.Fatalf("error adding PV %s to cache: %v", pv.Name, err)
 		}
 		if apiPVs == nil {
@@ -375,7 +402,7 @@ func (env *testEnv) updateClaims(ctx context.Context, pvcs []*v1.PersistentVolum
 
 func (env *testEnv) deleteVolumes(t *testing.T, pvs []*v1.PersistentVolume) {
 	for _, pv := range pvs {
-		if err := env.internalBinder.pvCache.store.Delete(pv); err != nil {
+		if err := env.internalPVInformer.Informer().GetIndexer().Delete(pv); err != nil {
 			t.Fatalf("Error deleting PV %s: %v", pv.Name, err)
 		}
 	}
@@ -383,7 +410,7 @@ func (env *testEnv) deleteVolumes(t *testing.T, pvs []*v1.PersistentVolume) {
 
 func (env *testEnv) deleteClaims(t *testing.T, pvcs []*v1.PersistentVolumeClaim) {
 	for _, pvc := range pvcs {
-		if err := env.internalBinder.pvcCache.store.Delete(pvc); err != nil {
+		if err := env.internalPVCInformer.Informer().GetIndexer().Delete(pvc); err != nil {
 			t.Fatalf("Error deleting PVC %s/%s: %v", pvc.Namespace, pvc.Name, err)
 		}
 	}
@@ -2278,6 +2305,27 @@ func TestCapacity(t *testing.T) {
 			},
 			reasons: ConflictReasons{ErrReasonNotEnoughSpace},
 		},
+		"capacity-exceeds-int64": {
+			// 800E saturates Value() to MaxInt64 and is still ordered above the 1Gi request.
+			pvcs: []*v1.PersistentVolumeClaim{provisionedPVC},
+			capacities: []*storagev1.CSIStorageCapacity{
+				makeCapacity("net", waitClassWithProvisioner, node1, "800E", ""),
+			},
+			expectedProvisions: []*DynamicProvision{{
+				PVC:          provisionedPVC,
+				NodeCapacity: makeCapacity("net", waitClassWithProvisioner, node1, "800E", ""),
+			}},
+		},
+		"insufficient-storage-exceeds-int64": {
+			// Both sizes saturate Value() to MaxInt64 and are compared as sufficient before Cmp.
+			pvcs: []*v1.PersistentVolumeClaim{
+				makeTestPVC("provisioned-pvc", "20E", "", pvcUnbound, "", "1", &waitClassWithProvisioner),
+			},
+			capacities: []*storagev1.CSIStorageCapacity{
+				makeCapacity("net", waitClassWithProvisioner, node1, "10E", ""),
+			},
+			reasons: ConflictReasons{ErrReasonNotEnoughSpace},
+		},
 	}
 
 	testNode := &v1.Node{
@@ -2343,6 +2391,171 @@ func TestCapacity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for name, scenario := range scenarios {
 				t.Run(name, func(t *testing.T) { run(t, scenario, optIn) })
+			}
+		})
+	}
+}
+
+// trackingSharedIndexInformer wraps a real SharedIndexInformer to record
+// currently active event handler registrations and optionally inject an
+// AddEventHandler error. This lets tests verify that VolumeBinding.Close and
+// NewVolumeBinder error paths unregister handlers without leaks.
+type trackingSharedIndexInformer struct {
+	cache.SharedIndexInformer
+	mu     sync.Mutex
+	addErr error
+	active map[cache.ResourceEventHandlerRegistration]struct{}
+}
+
+func newTrackingSharedIndexInformer(base cache.SharedIndexInformer, addErr error) *trackingSharedIndexInformer {
+	return &trackingSharedIndexInformer{
+		SharedIndexInformer: base,
+		addErr:              addErr,
+		active:              make(map[cache.ResourceEventHandlerRegistration]struct{}),
+	}
+}
+
+func (t *trackingSharedIndexInformer) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
+	if t.addErr != nil {
+		return nil, t.addErr
+	}
+	reg, err := t.SharedIndexInformer.AddEventHandler(handler)
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.active[reg] = struct{}{}
+	t.mu.Unlock()
+	return reg, nil
+}
+
+func (t *trackingSharedIndexInformer) RemoveEventHandler(reg cache.ResourceEventHandlerRegistration) error {
+	t.mu.Lock()
+	delete(t.active, reg)
+	t.mu.Unlock()
+	return t.SharedIndexInformer.RemoveEventHandler(reg)
+}
+
+func (t *trackingSharedIndexInformer) activeCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.active)
+}
+
+// trackingPVCInformer adapts PersistentVolumeClaimInformer so Informer() returns
+// a trackingSharedIndexInformer while delegating Lister() to the real informer.
+type trackingPVCInformer struct {
+	coreinformers.PersistentVolumeClaimInformer
+	informer cache.SharedIndexInformer
+}
+
+func (t trackingPVCInformer) Informer() cache.SharedIndexInformer { return t.informer }
+
+// trackingPVInformer adapts PersistentVolumeInformer so Informer() returns a
+// trackingSharedIndexInformer while delegating Lister() to the real informer.
+type trackingPVInformer struct {
+	coreinformers.PersistentVolumeInformer
+	informer cache.SharedIndexInformer
+}
+
+func (t trackingPVInformer) Informer() cache.SharedIndexInformer { return t.informer }
+
+// TestVolumeBindingClose builds a VolumeBinding plugin backed by tracking PV
+// and PVC informers, verifies one event handler is registered on each informer,
+// calls Close via io.Closer, and verifies both handlers are removed.
+func TestVolumeBindingClose(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	client := fake.NewClientset()
+	factory := informers.NewSharedInformerFactory(client, 0)
+	pvcTrack := newTrackingSharedIndexInformer(factory.Core().V1().PersistentVolumeClaims().Informer(), nil)
+	pvTrack := newTrackingSharedIndexInformer(factory.Core().V1().PersistentVolumes().Informer(), nil)
+
+	binder, err := NewVolumeBinder(
+		logger,
+		client,
+		feature.Features{},
+		factory.Core().V1().Pods(),
+		factory.Core().V1().Nodes(),
+		factory.Storage().V1().CSINodes(),
+		trackingPVCInformer{factory.Core().V1().PersistentVolumeClaims(), pvcTrack},
+		trackingPVInformer{factory.Core().V1().PersistentVolumes(), pvTrack},
+		factory.Storage().V1().StorageClasses(),
+		CapacityCheck{
+			CSIDriverInformer:          factory.Storage().V1().CSIDrivers(),
+			CSIStorageCapacityInformer: factory.Storage().V1().CSIStorageCapacities(),
+		},
+		time.Second,
+	)
+	if err != nil {
+		t.Fatalf("NewVolumeBinder() error = %v", err)
+	}
+	if pvcTrack.activeCount() != 1 || pvTrack.activeCount() != 1 {
+		t.Fatalf("expected 1 active handler each, got pvc=%d pv=%d", pvcTrack.activeCount(), pvTrack.activeCount())
+	}
+
+	pl := &VolumeBinding{Binder: binder}
+	var closer io.Closer = pl
+	if err := closer.Close(); err != nil {
+		t.Fatalf("VolumeBinding.Close() error = %v", err)
+	}
+	if pvcTrack.activeCount() != 0 || pvTrack.activeCount() != 0 {
+		t.Errorf("expected 0 active handlers after Close, got pvc=%d pv=%d", pvcTrack.activeCount(), pvTrack.activeCount())
+	}
+}
+
+// TestNewVolumeBinderPartialInitCleanup injects an AddEventHandler error into
+// either the PV or PVC informer and verifies NewVolumeBinder returns the error
+// and unregisters the handler from whichever informer succeeded.
+func TestNewVolumeBinderPartialInitCleanup(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	errAddFailed := errors.New("add event handler failed")
+
+	tests := []struct {
+		name      string
+		pvcAddErr error
+		pvAddErr  error
+	}{
+		{
+			name:     "PV failure closes PVC handler",
+			pvAddErr: errAddFailed,
+		},
+		{
+			name:      "PVC failure closes PV handler",
+			pvcAddErr: errAddFailed,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewClientset()
+			factory := informers.NewSharedInformerFactory(client, 0)
+			pvcTrack := newTrackingSharedIndexInformer(factory.Core().V1().PersistentVolumeClaims().Informer(), tc.pvcAddErr)
+			pvTrack := newTrackingSharedIndexInformer(factory.Core().V1().PersistentVolumes().Informer(), tc.pvAddErr)
+
+			binder, err := NewVolumeBinder(
+				logger,
+				client,
+				feature.Features{},
+				factory.Core().V1().Pods(),
+				factory.Core().V1().Nodes(),
+				factory.Storage().V1().CSINodes(),
+				trackingPVCInformer{factory.Core().V1().PersistentVolumeClaims(), pvcTrack},
+				trackingPVInformer{factory.Core().V1().PersistentVolumes(), pvTrack},
+				factory.Storage().V1().StorageClasses(),
+				CapacityCheck{
+					CSIDriverInformer:          factory.Storage().V1().CSIDrivers(),
+					CSIStorageCapacityInformer: factory.Storage().V1().CSIStorageCapacities(),
+				},
+				time.Second,
+			)
+			if !errors.Is(err, errAddFailed) {
+				t.Fatalf("NewVolumeBinder() error = %v, want %v", err, errAddFailed)
+			}
+			if binder != nil {
+				t.Errorf("NewVolumeBinder() returned non-nil binder on error")
+			}
+			if pvcTrack.activeCount() != 0 || pvTrack.activeCount() != 0 {
+				t.Errorf("expected 0 active handlers after partial init failure, got pvc=%d pv=%d", pvcTrack.activeCount(), pvTrack.activeCount())
 			}
 		})
 	}

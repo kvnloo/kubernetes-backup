@@ -71,7 +71,7 @@ type SVMController struct {
 func NewSVMController(
 	ctx context.Context,
 	kubeClient kubernetes.Interface,
-	dynamicClient *dynamic.DynamicClient,
+	dynamicClient dynamic.Interface,
 	svmInformer svminformers.StorageVersionMigrationInformer,
 	controllerName string,
 	mapper meta.ResettableRESTMapper,
@@ -90,7 +90,10 @@ func NewSVMController(
 		dependencyGraphBuilder: dependencyGraphBuilder,
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			rateLimiter,
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: controllerName},
+			workqueue.TypedRateLimitingQueueConfig[string]{
+				Logger: new(klog.FromContext(ctx)),
+				Name:   controllerName,
+			},
 		),
 		rateLimiter: rateLimiter,
 	}
@@ -136,7 +139,7 @@ func (svmc *SVMController) enqueue(svm *svmv1.StorageVersionMigration) {
 }
 
 func (svmc *SVMController) Run(ctx context.Context) {
-	defer utilruntime.HandleCrash()
+	defer utilruntime.HandleCrashWithContext(ctx)
 
 	logger := klog.FromContext(ctx)
 	logger.Info("Starting", "controller", svmc.controllerName)
@@ -224,7 +227,7 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 		return err
 	}
 	if !exists {
-		logger.V(4).Info("resource does not exist in our rest mapper", "gvr", gvr.String())
+		logger.V(4).Info("resource does not exist in our rest mapper", "resource", toBeProcessedSVM.Spec.Resource.String())
 		if toBeProcessedSVM.CreationTimestamp.Add(time.Minute).After(time.Now()) {
 			return fmt.Errorf("resource does not exist in rest mapper, requeuing to attempt again: %w", err)
 		}

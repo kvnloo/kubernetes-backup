@@ -88,8 +88,14 @@ var (
 		},
 		OpenAPIV3ClientFunc: func() (openapiclient.Client, error) {
 			c := openapitest.NewFakeClient()
-			c.PathsMap["api/v1"] = openapitest.FakeGroupVersion{GVSpec: fakeOpenAPIV3Legacy.SchemaBytesOrDie()}
-			c.PathsMap["apis/apps/v1"] = openapitest.FakeGroupVersion{GVSpec: fakeOpenAPIV3AppsV1.SchemaBytesOrDie()}
+			c.PathsMap["api/v1"] = &countingGroupVersion{
+				delegate:    openapitest.FakeGroupVersion{GVSpec: fakeOpenAPIV3Legacy.SchemaBytesOrDie()},
+				relativeURL: "/openapi/v3/api/v1?hash=corev1",
+			}
+			c.PathsMap["apis/apps/v1"] = &countingGroupVersion{
+				delegate:    openapitest.FakeGroupVersion{GVSpec: fakeOpenAPIV3AppsV1.SchemaBytesOrDie()},
+				relativeURL: "/openapi/v3/apis/apps/v1?hash=appsv1",
+			}
 			return c, nil
 		},
 	}
@@ -785,6 +791,48 @@ func TestOpenAPIV3DoesNotLoadV2(t *testing.T) {
 		}
 	})
 
+	t.Run("test apply when an unstructured object is specified - json merge patch", func(t *testing.T) {
+		nameWidget, currentWidget := readAndAnnotateUnstructured(t, filenameWidgetClientside)
+		pathWidget := "/namespaces/test/widgets/" + nameWidget
+
+		tf := cmdtesting.NewTestFactory().WithNamespace("test")
+		defer tf.Cleanup()
+
+		tf.UnstructuredClient = &fake.RESTClient{
+			NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+			Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+				switch p, m := req.URL.Path, req.Method; {
+				case p == pathWidget && m == "GET":
+					bodyWidget := io.NopCloser(bytes.NewReader(currentWidget))
+					return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: bodyWidget}, nil
+				case p == pathWidget && m == "PATCH":
+					validatePatchApplication(t, req, types.MergePatchType)
+					bodyWidget := io.NopCloser(bytes.NewReader(currentWidget))
+					return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: bodyWidget}, nil
+				default:
+					t.Fatalf("unexpected request: %#v\n%#v", req.URL, req)
+					return nil, nil
+				}
+			}),
+		}
+		tf.OpenAPISchemaFunc = AlwaysPanicSchema.OpenAPISchemaFn
+		tf.OpenAPIV3ClientFunc = FakeOpenAPISchema.OpenAPIV3ClientFunc
+		tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+
+		ioStreams, _, buf, errBuf := genericiooptions.NewTestIOStreams()
+		cmd := NewCmdApply("kubectl", tf, ioStreams)
+		require.NoError(t, cmd.Flags().Set("filename", filenameWidgetClientside))
+		require.NoError(t, cmd.Flags().Set("output", "name"))
+		cmd.Run(cmd, []string{})
+
+		expectWidget := "widget.unit-test.test.com/" + nameWidget + "\n"
+		if buf.String() != expectWidget {
+			t.Fatalf("unexpected output: %s\nexpected: %s", buf.String(), expectWidget)
+		}
+		if errBuf.String() != "" {
+			t.Fatalf("unexpected error output: %s", errBuf.String())
+		}
+	})
 }
 
 func TestApplyObject(t *testing.T) {
@@ -2566,7 +2614,15 @@ func TestLoadObjects(t *testing.T) {
 	}
 }
 
+// pinApplySetToolVersion makes the expected tooling annotation independent of the build version.
+func pinApplySetToolVersion(t *testing.T) {
+	orig := ApplySetToolVersion
+	ApplySetToolVersion = "v1.2.3"
+	t.Cleanup(func() { ApplySetToolVersion = orig })
+}
+
 func TestApplySetParentManagement(t *testing.T) {
+	pinApplySetToolVersion(t)
 	nameParentSecret := "my-set"
 	tf := cmdtesting.NewTestFactory().WithNamespace("test")
 	defer tf.Cleanup()
@@ -2613,7 +2669,7 @@ metadata:
   annotations:
     applyset.kubernetes.io/additional-namespaces: ""
     applyset.kubernetes.io/contains-group-kinds: ReplicationController
-    applyset.kubernetes.io/tooling: kubectl/v0.0.0-master+$Format:%H$
+    applyset.kubernetes.io/tooling: kubectl/v1.2.3
   labels:
     applyset.kubernetes.io/id: applyset-0eFHV8ySqp7XoShsGvyWFQD3s96yqwHmzc4e0HR1dsY-v1
   name: my-set
@@ -2646,7 +2702,7 @@ metadata:
   annotations:
     applyset.kubernetes.io/additional-namespaces: ""
     applyset.kubernetes.io/contains-group-kinds: ReplicationController,Service
-    applyset.kubernetes.io/tooling: kubectl/v0.0.0-master+$Format:%H$
+    applyset.kubernetes.io/tooling: kubectl/v1.2.3
   labels:
     applyset.kubernetes.io/id: applyset-0eFHV8ySqp7XoShsGvyWFQD3s96yqwHmzc4e0HR1dsY-v1
   name: my-set
@@ -2680,7 +2736,7 @@ metadata:
   annotations:
     applyset.kubernetes.io/additional-namespaces: ""
     applyset.kubernetes.io/contains-group-kinds: ReplicationController,Service
-    applyset.kubernetes.io/tooling: kubectl/v0.0.0-master+$Format:%H$
+    applyset.kubernetes.io/tooling: kubectl/v1.2.3
   labels:
     applyset.kubernetes.io/id: applyset-0eFHV8ySqp7XoShsGvyWFQD3s96yqwHmzc4e0HR1dsY-v1
   name: my-set
@@ -2714,7 +2770,7 @@ metadata:
   annotations:
     applyset.kubernetes.io/additional-namespaces: ""
     applyset.kubernetes.io/contains-group-kinds: Service
-    applyset.kubernetes.io/tooling: kubectl/v0.0.0-master+$Format:%H$
+    applyset.kubernetes.io/tooling: kubectl/v1.2.3
   labels:
     applyset.kubernetes.io/id: applyset-0eFHV8ySqp7XoShsGvyWFQD3s96yqwHmzc4e0HR1dsY-v1
   name: my-set
@@ -2828,6 +2884,7 @@ func TestApplySetInvalidLiveParent(t *testing.T) {
 }
 
 func TestApplySet_ClusterScopedCustomResourceParent(t *testing.T) {
+	pinApplySetToolVersion(t)
 	tf := cmdtesting.NewTestFactory()
 	defer tf.Cleanup()
 
@@ -2876,7 +2933,7 @@ metadata:
   annotations:
     applyset.kubernetes.io/additional-namespaces: test
     applyset.kubernetes.io/contains-group-kinds: ReplicationController
-    applyset.kubernetes.io/tooling: kubectl/v0.0.0-master+$Format:%H$
+    applyset.kubernetes.io/tooling: kubectl/v1.2.3
   labels:
     applyset.kubernetes.io/id: applyset-rhp1a-HVAVT_dFgyEygyA1BEB82HPp2o10UiFTpqtAs-v1
   name: my-set
@@ -3085,6 +3142,7 @@ func TestApplyWithPruneV2(t *testing.T) {
 }
 
 func TestApplySetUpdateConflictsAreRetried(t *testing.T) {
+	pinApplySetToolVersion(t)
 	nameParentSecret := "my-set"
 	pathSecret := "/namespaces/test/secrets/" + nameParentSecret
 	secretYaml := `apiVersion: v1
@@ -3093,7 +3151,7 @@ metadata:
   annotations:
     applyset.kubernetes.io/additional-namespaces: ""
     applyset.kubernetes.io/contains-group-resources: replicationcontrollers
-    applyset.kubernetes.io/tooling: kubectl/v0.0.0-master+$Format:%H$
+    applyset.kubernetes.io/tooling: kubectl/v1.2.3
   labels:
     applyset.kubernetes.io/id: applyset-0eFHV8ySqp7XoShsGvyWFQD3s96yqwHmzc4e0HR1dsY-v1
   name: my-set

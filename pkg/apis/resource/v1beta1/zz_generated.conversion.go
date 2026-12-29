@@ -110,6 +110,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.CounterRequirement)(nil), (*resource.CounterRequirement)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_CounterRequirement_To_resource_CounterRequirement(a.(*resourcev1beta1.CounterRequirement), b.(*resource.CounterRequirement), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resource.CounterRequirement)(nil), (*resourcev1beta1.CounterRequirement)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_CounterRequirement_To_v1beta1_CounterRequirement(a.(*resource.CounterRequirement), b.(*resourcev1beta1.CounterRequirement), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.CounterSet)(nil), (*resource.CounterSet)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1beta1_CounterSet_To_resource_CounterSet(a.(*resourcev1beta1.CounterSet), b.(*resource.CounterSet), scope)
 	}); err != nil {
@@ -117,6 +127,26 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}
 	if err := s.AddGeneratedConversionFunc((*resource.CounterSet)(nil), (*resourcev1beta1.CounterSet)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_resource_CounterSet_To_v1beta1_CounterSet(a.(*resource.CounterSet), b.(*resourcev1beta1.CounterSet), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.CounterSetConsumption)(nil), (*resource.CounterSetConsumption)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_CounterSetConsumption_To_resource_CounterSetConsumption(a.(*resourcev1beta1.CounterSetConsumption), b.(*resource.CounterSetConsumption), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resource.CounterSetConsumption)(nil), (*resourcev1beta1.CounterSetConsumption)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_CounterSetConsumption_To_v1beta1_CounterSetConsumption(a.(*resource.CounterSetConsumption), b.(*resourcev1beta1.CounterSetConsumption), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.CounterValueFrom)(nil), (*resource.CounterValueFrom)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_CounterValueFrom_To_resource_CounterValueFrom(a.(*resourcev1beta1.CounterValueFrom), b.(*resource.CounterValueFrom), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resource.CounterValueFrom)(nil), (*resourcev1beta1.CounterValueFrom)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_CounterValueFrom_To_v1beta1_CounterValueFrom(a.(*resource.CounterValueFrom), b.(*resourcev1beta1.CounterValueFrom), scope)
 	}); err != nil {
 		return err
 	}
@@ -250,6 +280,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.DeviceDerivedAttribute)(nil), (*resource.DeviceDerivedAttribute)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_DeviceDerivedAttribute_To_resource_DeviceDerivedAttribute(a.(*resourcev1beta1.DeviceDerivedAttribute), b.(*resource.DeviceDerivedAttribute), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resource.DeviceDerivedAttribute)(nil), (*resourcev1beta1.DeviceDerivedAttribute)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_DeviceDerivedAttribute_To_v1beta1_DeviceDerivedAttribute(a.(*resource.DeviceDerivedAttribute), b.(*resourcev1beta1.DeviceDerivedAttribute), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.DeviceRequestAllocationResult)(nil), (*resource.DeviceRequestAllocationResult)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1beta1_DeviceRequestAllocationResult_To_resource_DeviceRequestAllocationResult(a.(*resourcev1beta1.DeviceRequestAllocationResult), b.(*resource.DeviceRequestAllocationResult), scope)
 	}); err != nil {
@@ -300,6 +340,16 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.ExtendedResourceRequest)(nil), (*resource.ExtendedResourceRequest)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_ExtendedResourceRequest_To_resource_ExtendedResourceRequest(a.(*resourcev1beta1.ExtendedResourceRequest), b.(*resource.ExtendedResourceRequest), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resource.ExtendedResourceRequest)(nil), (*resourcev1beta1.ExtendedResourceRequest)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_ExtendedResourceRequest_To_v1beta1_ExtendedResourceRequest(a.(*resource.ExtendedResourceRequest), b.(*resourcev1beta1.ExtendedResourceRequest), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.NetworkDeviceData)(nil), (*resource.NetworkDeviceData)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1beta1_NetworkDeviceData_To_resource_NetworkDeviceData(a.(*resourcev1beta1.NetworkDeviceData), b.(*resource.NetworkDeviceData), scope)
 	}); err != nil {
@@ -310,13 +360,33 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
-	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.NodeAllocatableResourceMapping)(nil), (*resource.NodeAllocatableResourceMapping)(nil), func(a, b interface{}, scope conversion.Scope) error {
-		return Convert_v1beta1_NodeAllocatableResourceMapping_To_resource_NodeAllocatableResourceMapping(a.(*resourcev1beta1.NodeAllocatableResourceMapping), b.(*resource.NodeAllocatableResourceMapping), scope)
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.NodeAllocatableMapping)(nil), (*resource.NodeAllocatableMapping)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_NodeAllocatableMapping_To_resource_NodeAllocatableMapping(a.(*resourcev1beta1.NodeAllocatableMapping), b.(*resource.NodeAllocatableMapping), scope)
 	}); err != nil {
 		return err
 	}
-	if err := s.AddGeneratedConversionFunc((*resource.NodeAllocatableResourceMapping)(nil), (*resourcev1beta1.NodeAllocatableResourceMapping)(nil), func(a, b interface{}, scope conversion.Scope) error {
-		return Convert_resource_NodeAllocatableResourceMapping_To_v1beta1_NodeAllocatableResourceMapping(a.(*resource.NodeAllocatableResourceMapping), b.(*resourcev1beta1.NodeAllocatableResourceMapping), scope)
+	if err := s.AddGeneratedConversionFunc((*resource.NodeAllocatableMapping)(nil), (*resourcev1beta1.NodeAllocatableMapping)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_NodeAllocatableMapping_To_v1beta1_NodeAllocatableMapping(a.(*resource.NodeAllocatableMapping), b.(*resourcev1beta1.NodeAllocatableMapping), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.NodeAllocatableOverhead)(nil), (*resource.NodeAllocatableOverhead)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_NodeAllocatableOverhead_To_resource_NodeAllocatableOverhead(a.(*resourcev1beta1.NodeAllocatableOverhead), b.(*resource.NodeAllocatableOverhead), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resource.NodeAllocatableOverhead)(nil), (*resourcev1beta1.NodeAllocatableOverhead)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_NodeAllocatableOverhead_To_v1beta1_NodeAllocatableOverhead(a.(*resource.NodeAllocatableOverhead), b.(*resourcev1beta1.NodeAllocatableOverhead), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resourcev1beta1.NodeAllocatableResource)(nil), (*resource.NodeAllocatableResource)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1beta1_NodeAllocatableResource_To_resource_NodeAllocatableResource(a.(*resourcev1beta1.NodeAllocatableResource), b.(*resource.NodeAllocatableResource), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*resource.NodeAllocatableResource)(nil), (*resourcev1beta1.NodeAllocatableResource)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_resource_NodeAllocatableResource_To_v1beta1_NodeAllocatableResource(a.(*resource.NodeAllocatableResource), b.(*resourcev1beta1.NodeAllocatableResource), scope)
 	}); err != nil {
 		return err
 	}
@@ -613,6 +683,26 @@ func Convert_resource_Counter_To_v1beta1_Counter(in *resource.Counter, out *reso
 	return autoConvert_resource_Counter_To_v1beta1_Counter(in, out, s)
 }
 
+func autoConvert_v1beta1_CounterRequirement_To_resource_CounterRequirement(in *resourcev1beta1.CounterRequirement, out *resource.CounterRequirement, s conversion.Scope) error {
+	*out = *(*resource.CounterRequirement)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1beta1_CounterRequirement_To_resource_CounterRequirement is an autogenerated conversion function.
+func Convert_v1beta1_CounterRequirement_To_resource_CounterRequirement(in *resourcev1beta1.CounterRequirement, out *resource.CounterRequirement, s conversion.Scope) error {
+	return autoConvert_v1beta1_CounterRequirement_To_resource_CounterRequirement(in, out, s)
+}
+
+func autoConvert_resource_CounterRequirement_To_v1beta1_CounterRequirement(in *resource.CounterRequirement, out *resourcev1beta1.CounterRequirement, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.CounterRequirement)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_resource_CounterRequirement_To_v1beta1_CounterRequirement is an autogenerated conversion function.
+func Convert_resource_CounterRequirement_To_v1beta1_CounterRequirement(in *resource.CounterRequirement, out *resourcev1beta1.CounterRequirement, s conversion.Scope) error {
+	return autoConvert_resource_CounterRequirement_To_v1beta1_CounterRequirement(in, out, s)
+}
+
 func autoConvert_v1beta1_CounterSet_To_resource_CounterSet(in *resourcev1beta1.CounterSet, out *resource.CounterSet, s conversion.Scope) error {
 	*out = *(*resource.CounterSet)(unsafe.Pointer(in))
 	return nil
@@ -631,6 +721,46 @@ func autoConvert_resource_CounterSet_To_v1beta1_CounterSet(in *resource.CounterS
 // Convert_resource_CounterSet_To_v1beta1_CounterSet is an autogenerated conversion function.
 func Convert_resource_CounterSet_To_v1beta1_CounterSet(in *resource.CounterSet, out *resourcev1beta1.CounterSet, s conversion.Scope) error {
 	return autoConvert_resource_CounterSet_To_v1beta1_CounterSet(in, out, s)
+}
+
+func autoConvert_v1beta1_CounterSetConsumption_To_resource_CounterSetConsumption(in *resourcev1beta1.CounterSetConsumption, out *resource.CounterSetConsumption, s conversion.Scope) error {
+	*out = *(*resource.CounterSetConsumption)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1beta1_CounterSetConsumption_To_resource_CounterSetConsumption is an autogenerated conversion function.
+func Convert_v1beta1_CounterSetConsumption_To_resource_CounterSetConsumption(in *resourcev1beta1.CounterSetConsumption, out *resource.CounterSetConsumption, s conversion.Scope) error {
+	return autoConvert_v1beta1_CounterSetConsumption_To_resource_CounterSetConsumption(in, out, s)
+}
+
+func autoConvert_resource_CounterSetConsumption_To_v1beta1_CounterSetConsumption(in *resource.CounterSetConsumption, out *resourcev1beta1.CounterSetConsumption, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.CounterSetConsumption)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_resource_CounterSetConsumption_To_v1beta1_CounterSetConsumption is an autogenerated conversion function.
+func Convert_resource_CounterSetConsumption_To_v1beta1_CounterSetConsumption(in *resource.CounterSetConsumption, out *resourcev1beta1.CounterSetConsumption, s conversion.Scope) error {
+	return autoConvert_resource_CounterSetConsumption_To_v1beta1_CounterSetConsumption(in, out, s)
+}
+
+func autoConvert_v1beta1_CounterValueFrom_To_resource_CounterValueFrom(in *resourcev1beta1.CounterValueFrom, out *resource.CounterValueFrom, s conversion.Scope) error {
+	*out = *(*resource.CounterValueFrom)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1beta1_CounterValueFrom_To_resource_CounterValueFrom is an autogenerated conversion function.
+func Convert_v1beta1_CounterValueFrom_To_resource_CounterValueFrom(in *resourcev1beta1.CounterValueFrom, out *resource.CounterValueFrom, s conversion.Scope) error {
+	return autoConvert_v1beta1_CounterValueFrom_To_resource_CounterValueFrom(in, out, s)
+}
+
+func autoConvert_resource_CounterValueFrom_To_v1beta1_CounterValueFrom(in *resource.CounterValueFrom, out *resourcev1beta1.CounterValueFrom, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.CounterValueFrom)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_resource_CounterValueFrom_To_v1beta1_CounterValueFrom is an autogenerated conversion function.
+func Convert_resource_CounterValueFrom_To_v1beta1_CounterValueFrom(in *resource.CounterValueFrom, out *resourcev1beta1.CounterValueFrom, s conversion.Scope) error {
+	return autoConvert_resource_CounterValueFrom_To_v1beta1_CounterValueFrom(in, out, s)
 }
 
 func autoConvert_v1beta1_Device_To_resource_Device(in *resourcev1beta1.Device, out *resource.Device, s conversion.Scope) error {
@@ -652,7 +782,7 @@ func autoConvert_resource_Device_To_v1beta1_Device(in *resource.Device, out *res
 	// WARNING: in.BindingConditions requires manual conversion: does not exist in peer-type
 	// WARNING: in.BindingFailureConditions requires manual conversion: does not exist in peer-type
 	// WARNING: in.AllowMultipleAllocations requires manual conversion: does not exist in peer-type
-	// WARNING: in.NodeAllocatableResourceMappings requires manual conversion: does not exist in peer-type
+	// WARNING: in.NodeAllocatableResources requires manual conversion: does not exist in peer-type
 	return nil
 }
 
@@ -948,6 +1078,26 @@ func Convert_resource_DeviceCounterConsumption_To_v1beta1_DeviceCounterConsumpti
 	return autoConvert_resource_DeviceCounterConsumption_To_v1beta1_DeviceCounterConsumption(in, out, s)
 }
 
+func autoConvert_v1beta1_DeviceDerivedAttribute_To_resource_DeviceDerivedAttribute(in *resourcev1beta1.DeviceDerivedAttribute, out *resource.DeviceDerivedAttribute, s conversion.Scope) error {
+	*out = *(*resource.DeviceDerivedAttribute)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1beta1_DeviceDerivedAttribute_To_resource_DeviceDerivedAttribute is an autogenerated conversion function.
+func Convert_v1beta1_DeviceDerivedAttribute_To_resource_DeviceDerivedAttribute(in *resourcev1beta1.DeviceDerivedAttribute, out *resource.DeviceDerivedAttribute, s conversion.Scope) error {
+	return autoConvert_v1beta1_DeviceDerivedAttribute_To_resource_DeviceDerivedAttribute(in, out, s)
+}
+
+func autoConvert_resource_DeviceDerivedAttribute_To_v1beta1_DeviceDerivedAttribute(in *resource.DeviceDerivedAttribute, out *resourcev1beta1.DeviceDerivedAttribute, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.DeviceDerivedAttribute)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_resource_DeviceDerivedAttribute_To_v1beta1_DeviceDerivedAttribute is an autogenerated conversion function.
+func Convert_resource_DeviceDerivedAttribute_To_v1beta1_DeviceDerivedAttribute(in *resource.DeviceDerivedAttribute, out *resourcev1beta1.DeviceDerivedAttribute, s conversion.Scope) error {
+	return autoConvert_resource_DeviceDerivedAttribute_To_v1beta1_DeviceDerivedAttribute(in, out, s)
+}
+
 func autoConvert_v1beta1_DeviceRequest_To_resource_DeviceRequest(in *resourcev1beta1.DeviceRequest, out *resource.DeviceRequest, s conversion.Scope) error {
 	out.Name = in.Name
 	// WARNING: in.DeviceClassName requires manual conversion: does not exist in peer-type
@@ -958,6 +1108,7 @@ func autoConvert_v1beta1_DeviceRequest_To_resource_DeviceRequest(in *resourcev1b
 	out.FirstAvailable = *(*[]resource.DeviceSubRequest)(unsafe.Pointer(&in.FirstAvailable))
 	// WARNING: in.Tolerations requires manual conversion: does not exist in peer-type
 	// WARNING: in.Capacity requires manual conversion: does not exist in peer-type
+	// WARNING: in.DerivedAttributes requires manual conversion: does not exist in peer-type
 	return nil
 }
 
@@ -1068,6 +1219,26 @@ func Convert_resource_DeviceToleration_To_v1beta1_DeviceToleration(in *resource.
 	return autoConvert_resource_DeviceToleration_To_v1beta1_DeviceToleration(in, out, s)
 }
 
+func autoConvert_v1beta1_ExtendedResourceRequest_To_resource_ExtendedResourceRequest(in *resourcev1beta1.ExtendedResourceRequest, out *resource.ExtendedResourceRequest, s conversion.Scope) error {
+	*out = *(*resource.ExtendedResourceRequest)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1beta1_ExtendedResourceRequest_To_resource_ExtendedResourceRequest is an autogenerated conversion function.
+func Convert_v1beta1_ExtendedResourceRequest_To_resource_ExtendedResourceRequest(in *resourcev1beta1.ExtendedResourceRequest, out *resource.ExtendedResourceRequest, s conversion.Scope) error {
+	return autoConvert_v1beta1_ExtendedResourceRequest_To_resource_ExtendedResourceRequest(in, out, s)
+}
+
+func autoConvert_resource_ExtendedResourceRequest_To_v1beta1_ExtendedResourceRequest(in *resource.ExtendedResourceRequest, out *resourcev1beta1.ExtendedResourceRequest, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.ExtendedResourceRequest)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_resource_ExtendedResourceRequest_To_v1beta1_ExtendedResourceRequest is an autogenerated conversion function.
+func Convert_resource_ExtendedResourceRequest_To_v1beta1_ExtendedResourceRequest(in *resource.ExtendedResourceRequest, out *resourcev1beta1.ExtendedResourceRequest, s conversion.Scope) error {
+	return autoConvert_resource_ExtendedResourceRequest_To_v1beta1_ExtendedResourceRequest(in, out, s)
+}
+
 func autoConvert_v1beta1_NetworkDeviceData_To_resource_NetworkDeviceData(in *resourcev1beta1.NetworkDeviceData, out *resource.NetworkDeviceData, s conversion.Scope) error {
 	*out = *(*resource.NetworkDeviceData)(unsafe.Pointer(in))
 	return nil
@@ -1088,24 +1259,64 @@ func Convert_resource_NetworkDeviceData_To_v1beta1_NetworkDeviceData(in *resourc
 	return autoConvert_resource_NetworkDeviceData_To_v1beta1_NetworkDeviceData(in, out, s)
 }
 
-func autoConvert_v1beta1_NodeAllocatableResourceMapping_To_resource_NodeAllocatableResourceMapping(in *resourcev1beta1.NodeAllocatableResourceMapping, out *resource.NodeAllocatableResourceMapping, s conversion.Scope) error {
-	*out = *(*resource.NodeAllocatableResourceMapping)(unsafe.Pointer(in))
+func autoConvert_v1beta1_NodeAllocatableMapping_To_resource_NodeAllocatableMapping(in *resourcev1beta1.NodeAllocatableMapping, out *resource.NodeAllocatableMapping, s conversion.Scope) error {
+	*out = *(*resource.NodeAllocatableMapping)(unsafe.Pointer(in))
 	return nil
 }
 
-// Convert_v1beta1_NodeAllocatableResourceMapping_To_resource_NodeAllocatableResourceMapping is an autogenerated conversion function.
-func Convert_v1beta1_NodeAllocatableResourceMapping_To_resource_NodeAllocatableResourceMapping(in *resourcev1beta1.NodeAllocatableResourceMapping, out *resource.NodeAllocatableResourceMapping, s conversion.Scope) error {
-	return autoConvert_v1beta1_NodeAllocatableResourceMapping_To_resource_NodeAllocatableResourceMapping(in, out, s)
+// Convert_v1beta1_NodeAllocatableMapping_To_resource_NodeAllocatableMapping is an autogenerated conversion function.
+func Convert_v1beta1_NodeAllocatableMapping_To_resource_NodeAllocatableMapping(in *resourcev1beta1.NodeAllocatableMapping, out *resource.NodeAllocatableMapping, s conversion.Scope) error {
+	return autoConvert_v1beta1_NodeAllocatableMapping_To_resource_NodeAllocatableMapping(in, out, s)
 }
 
-func autoConvert_resource_NodeAllocatableResourceMapping_To_v1beta1_NodeAllocatableResourceMapping(in *resource.NodeAllocatableResourceMapping, out *resourcev1beta1.NodeAllocatableResourceMapping, s conversion.Scope) error {
-	*out = *(*resourcev1beta1.NodeAllocatableResourceMapping)(unsafe.Pointer(in))
+func autoConvert_resource_NodeAllocatableMapping_To_v1beta1_NodeAllocatableMapping(in *resource.NodeAllocatableMapping, out *resourcev1beta1.NodeAllocatableMapping, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.NodeAllocatableMapping)(unsafe.Pointer(in))
 	return nil
 }
 
-// Convert_resource_NodeAllocatableResourceMapping_To_v1beta1_NodeAllocatableResourceMapping is an autogenerated conversion function.
-func Convert_resource_NodeAllocatableResourceMapping_To_v1beta1_NodeAllocatableResourceMapping(in *resource.NodeAllocatableResourceMapping, out *resourcev1beta1.NodeAllocatableResourceMapping, s conversion.Scope) error {
-	return autoConvert_resource_NodeAllocatableResourceMapping_To_v1beta1_NodeAllocatableResourceMapping(in, out, s)
+// Convert_resource_NodeAllocatableMapping_To_v1beta1_NodeAllocatableMapping is an autogenerated conversion function.
+func Convert_resource_NodeAllocatableMapping_To_v1beta1_NodeAllocatableMapping(in *resource.NodeAllocatableMapping, out *resourcev1beta1.NodeAllocatableMapping, s conversion.Scope) error {
+	return autoConvert_resource_NodeAllocatableMapping_To_v1beta1_NodeAllocatableMapping(in, out, s)
+}
+
+func autoConvert_v1beta1_NodeAllocatableOverhead_To_resource_NodeAllocatableOverhead(in *resourcev1beta1.NodeAllocatableOverhead, out *resource.NodeAllocatableOverhead, s conversion.Scope) error {
+	*out = *(*resource.NodeAllocatableOverhead)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1beta1_NodeAllocatableOverhead_To_resource_NodeAllocatableOverhead is an autogenerated conversion function.
+func Convert_v1beta1_NodeAllocatableOverhead_To_resource_NodeAllocatableOverhead(in *resourcev1beta1.NodeAllocatableOverhead, out *resource.NodeAllocatableOverhead, s conversion.Scope) error {
+	return autoConvert_v1beta1_NodeAllocatableOverhead_To_resource_NodeAllocatableOverhead(in, out, s)
+}
+
+func autoConvert_resource_NodeAllocatableOverhead_To_v1beta1_NodeAllocatableOverhead(in *resource.NodeAllocatableOverhead, out *resourcev1beta1.NodeAllocatableOverhead, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.NodeAllocatableOverhead)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_resource_NodeAllocatableOverhead_To_v1beta1_NodeAllocatableOverhead is an autogenerated conversion function.
+func Convert_resource_NodeAllocatableOverhead_To_v1beta1_NodeAllocatableOverhead(in *resource.NodeAllocatableOverhead, out *resourcev1beta1.NodeAllocatableOverhead, s conversion.Scope) error {
+	return autoConvert_resource_NodeAllocatableOverhead_To_v1beta1_NodeAllocatableOverhead(in, out, s)
+}
+
+func autoConvert_v1beta1_NodeAllocatableResource_To_resource_NodeAllocatableResource(in *resourcev1beta1.NodeAllocatableResource, out *resource.NodeAllocatableResource, s conversion.Scope) error {
+	*out = *(*resource.NodeAllocatableResource)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_v1beta1_NodeAllocatableResource_To_resource_NodeAllocatableResource is an autogenerated conversion function.
+func Convert_v1beta1_NodeAllocatableResource_To_resource_NodeAllocatableResource(in *resourcev1beta1.NodeAllocatableResource, out *resource.NodeAllocatableResource, s conversion.Scope) error {
+	return autoConvert_v1beta1_NodeAllocatableResource_To_resource_NodeAllocatableResource(in, out, s)
+}
+
+func autoConvert_resource_NodeAllocatableResource_To_v1beta1_NodeAllocatableResource(in *resource.NodeAllocatableResource, out *resourcev1beta1.NodeAllocatableResource, s conversion.Scope) error {
+	*out = *(*resourcev1beta1.NodeAllocatableResource)(unsafe.Pointer(in))
+	return nil
+}
+
+// Convert_resource_NodeAllocatableResource_To_v1beta1_NodeAllocatableResource is an autogenerated conversion function.
+func Convert_resource_NodeAllocatableResource_To_v1beta1_NodeAllocatableResource(in *resource.NodeAllocatableResource, out *resourcev1beta1.NodeAllocatableResource, s conversion.Scope) error {
+	return autoConvert_resource_NodeAllocatableResource_To_v1beta1_NodeAllocatableResource(in, out, s)
 }
 
 func autoConvert_v1beta1_OpaqueDeviceConfiguration_To_resource_OpaqueDeviceConfiguration(in *resourcev1beta1.OpaqueDeviceConfiguration, out *resource.OpaqueDeviceConfiguration, s conversion.Scope) error {
@@ -1473,6 +1684,8 @@ func autoConvert_v1beta1_ResourceSliceSpec_To_resource_ResourceSliceSpec(in *res
 	}
 	out.PerDeviceNodeSelection = (*bool)(unsafe.Pointer(in.PerDeviceNodeSelection))
 	out.SharedCounters = *(*[]resource.CounterSet)(unsafe.Pointer(&in.SharedCounters))
+	out.PartitionTypeAttribute = (*resource.FullyQualifiedName)(unsafe.Pointer(in.PartitionTypeAttribute))
+	out.SkipNodeOperations = *(*[]resource.SkipNodeOperation)(unsafe.Pointer(&in.SkipNodeOperations))
 	return nil
 }
 
@@ -1501,5 +1714,7 @@ func autoConvert_resource_ResourceSliceSpec_To_v1beta1_ResourceSliceSpec(in *res
 	}
 	out.PerDeviceNodeSelection = (*bool)(unsafe.Pointer(in.PerDeviceNodeSelection))
 	out.SharedCounters = *(*[]resourcev1beta1.CounterSet)(unsafe.Pointer(&in.SharedCounters))
+	out.PartitionTypeAttribute = (*resourcev1beta1.FullyQualifiedName)(unsafe.Pointer(in.PartitionTypeAttribute))
+	out.SkipNodeOperations = *(*[]resourcev1beta1.SkipNodeOperation)(unsafe.Pointer(&in.SkipNodeOperations))
 	return nil
 }

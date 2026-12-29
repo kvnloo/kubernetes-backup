@@ -327,7 +327,7 @@ const (
 	MinExternalEtcdVersion = "3.5.24-0"
 
 	// DefaultEtcdVersion indicates the default etcd version that kubeadm uses
-	DefaultEtcdVersion = "3.7.0-0"
+	DefaultEtcdVersion = "3.7.5-0"
 
 	// Etcd defines variable used internally when referring to etcd component
 	Etcd = "etcd"
@@ -365,7 +365,7 @@ const (
 	CoreDNSImageName = "coredns"
 
 	// CoreDNSVersion is the version of CoreDNS to be deployed if it is used
-	CoreDNSVersion = "v1.14.4"
+	CoreDNSVersion = "v1.15.0"
 
 	// ClusterConfigurationKind is the string kind value for the ClusterConfiguration struct
 	ClusterConfigurationKind = "ClusterConfiguration"
@@ -508,10 +508,14 @@ var (
 	// k8s version key is not defined (out of bounds). This allows for kubeadm to assume
 	// an etcd version even if the map is not yet updated before a release. The user will
 	// get a warning in that case, so ideally the map should be updated for each release.
+	//
+	// When adding a new Kubernetes version, use the etcd minor version that release is
+	// tested with, per the etcd and Kubernetes version matrix:
+	// https://github.com/etcd-io/etcd/blob/main/Documentation/contributor-guide/dependency_management.md#etcd-and-kubernetes-version-matrix
 	SupportedEtcdVersion = map[uint8]string{
-		34: "3.7.0-0",
-		35: "3.7.0-0",
-		36: "3.7.0-0",
+		37: "3.7.5-0",
+		38: "3.7.5-0",
+		39: "3.7.5-0",
 	}
 
 	// KubeadmCertsClusterRoleName sets the name for the ClusterRole that allows
@@ -715,4 +719,21 @@ func GetAPIServerVirtualIP(svcSubnetList string) (net.IP, error) {
 		return nil, errors.Wrapf(err, "unable to get the first IP address from the given CIDR: %s", svcSubnet.String())
 	}
 	return internalAPIServerVirtualIP, nil
+}
+
+// OverrideVersionsForTest replaces MinimumControlPlaneVersion and CurrentKubernetesVersion
+// (nil leaves a value unchanged) and returns a function that restores the originals,
+// e.g. for t.Cleanup. It modifies globals without locking, so callers must not run in parallel.
+// It must only be used from tests.
+func OverrideVersionsForTest(minControlPlane, current *version.Version) (restore func()) {
+	origMin, origCurrent := MinimumControlPlaneVersion, CurrentKubernetesVersion
+	if minControlPlane != nil {
+		MinimumControlPlaneVersion = minControlPlane
+	}
+	if current != nil {
+		CurrentKubernetesVersion = current
+	}
+	return func() {
+		MinimumControlPlaneVersion, CurrentKubernetesVersion = origMin, origCurrent
+	}
 }

@@ -19,7 +19,9 @@ package files
 
 import (
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"k8s.io/klog/v2"
@@ -53,6 +55,34 @@ func CopyFile(src, dest string) error {
 	_, err = io.Copy(destFile, sourceFile)
 
 	return err
+}
+
+// CopyDir copies the content of a folder to dest, which is created if needed.
+// If src is a symlink to a folder, the content of that folder is copied.
+func CopyDir(src, dest string) error {
+	// WalkDir does not follow a symlink passed as the root.
+	src, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return err
+	}
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dest, rel)
+		if !d.IsDir() {
+			return CopyFile(path, target)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return os.MkdirAll(target, info.Mode().Perm())
+	})
 }
 
 // MoveFile moves a file from src to dest.

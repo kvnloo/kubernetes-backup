@@ -26,22 +26,23 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/blang/semver/v4"
-	"github.com/google/cel-go/cel"
-	"github.com/google/cel-go/checker"
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
-	"github.com/google/cel-go/common/types/traits"
-	"github.com/google/cel-go/ext"
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/checker"
+	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
+	"cel.dev/cel-go/ext"
 
 	"k8s.io/utils/ptr"
 
+	"github.com/blang/semver/v4"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/util/version"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 	apiservercel "k8s.io/apiserver/pkg/cel"
 	"k8s.io/apiserver/pkg/cel/environment"
 	"k8s.io/apiserver/pkg/cel/library"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 )
 
 const (
@@ -114,13 +115,15 @@ type Device struct {
 	// string attribute.
 	Driver                   string
 	AllowMultipleAllocations *bool
-	Attributes               map[resourceapi.QualifiedName]resourceapi.DeviceAttribute
-	Capacity                 map[resourceapi.QualifiedName]resourceapi.DeviceCapacity
+	LookupUniqueString       func(string) draapi.UniqueString
+	Attributes               draapi.DeviceAttributes
+	Capacity                 draapi.DeviceCapacities
 }
 
 type compiler struct {
 	envset        *environment.EnvSet
 	declaredTypes []*apiservercel.DeclType
+	features      Features
 }
 
 // Options contains several additional parameters
@@ -136,12 +139,15 @@ type Options struct {
 	// DisableCostEstimation can be set to skip estimating the worst-case CEL cost.
 	// If disabled or after an error, [CompilationResult.MaxCost] will be set to [math.Uint64].
 	DisableCostEstimation bool
+
+	// DerivedAttribute indicates if the expression is for a derived attribute.
+	DerivedAttribute bool
 }
 
 // CompileCELExpression returns a compiled CEL expression. It evaluates to bool.
 //
 // TODO (https://github.com/kubernetes/kubernetes/issues/125826): validate AST to detect invalid attribute names.
-func (c compiler) CompileCELExpression(expression string, options Options) CompilationResult {
+func (c *compiler) CompileCELExpression(expression string, options Options) CompilationResult {
 	resultError := func(errorString string, errType apiservercel.ErrorType) CompilationResult {
 		return CompilationResult{
 			Error: &apiservercel.Error{
@@ -169,14 +175,8 @@ func (c compiler) CompileCELExpression(expression string, options Options) Compi
 		return resultError("unexpected error loading CEL environment: "+err.Error(), apiservercel.ErrorTypeInternal)
 	}
 
-	// This has to be valid because the end result of a CEL expression might be
-	// a boolean type, which then has the attribute type of this environment.
-	expectedReturnType := cel.BoolType
-	if ast.OutputType().IsExactType(expectedReturnType) ||
-		ast.OutputType().IsExactType(typesFromEnv.attributeType.CelType()) {
-		// Okay, is one of the acceptable types.
-	} else {
-		return resultError(fmt.Sprintf("must evaluate to %v or the unknown type, not %v", expectedReturnType.String(), ast.OutputType().String()), apiservercel.ErrorTypeInvalid)
+	if outputTypeErr := c.validateOutputType(typesFromEnv, ast.OutputType(), envType, options.DerivedAttribute); outputTypeErr != nil {
+		return resultError(outputTypeErr.Detail, outputTypeErr.Type)
 	}
 
 	_, err = cel.AstToCheckedExpr(ast)
@@ -288,77 +288,29 @@ func (c *compiler) getDeclType(t *cel.Type) *apiservercel.DeclType {
 	return nil
 }
 
-// getAttributeValue returns the native representation of the one value that
-// should be stored in the attribute, otherwise an error. An error is
-// also returned when there is no supported value.
-func (c CompilationResult) getAttributeValue(attr resourceapi.DeviceAttribute) (any, error) {
-	switch {
-	case attr.IntValues != nil:
-		return attr.IntValues, nil
-	case attr.BoolValues != nil:
-		return attr.BoolValues, nil
-	case attr.StringValues != nil:
-		return attr.StringValues, nil
-	case attr.VersionValues != nil:
-		semVers := make([]apiservercel.Semver, len(attr.VersionValues))
-		for i, versionStr := range attr.VersionValues {
-			v, err := semver.Parse(versionStr)
-			if err != nil {
-				return nil, fmt.Errorf("parse semantic version: %w", err)
-			}
-			semVers[i] = apiservercel.Semver{Version: v}
-		}
-		return semVers, nil
-	case attr.IntValue != nil:
-		return *attr.IntValue, nil
-	case attr.BoolValue != nil:
-		return *attr.BoolValue, nil
-	case attr.StringValue != nil:
-		return *attr.StringValue, nil
-	case attr.VersionValue != nil:
-		v, err := semver.Parse(*attr.VersionValue)
-		if err != nil {
-			return nil, fmt.Errorf("parse semantic version: %w", err)
-		}
-		return apiservercel.Semver{Version: v}, nil
-	default:
-		return nil, errors.New("unsupported attribute value")
-	}
-}
-
 var boolType = reflect.TypeOf(true)
 
-func (c CompilationResult) DeviceMatches(ctx context.Context, input Device) (bool, *cel.EvalDetails, error) {
-	// TODO (future): avoid building these maps and instead use a proxy
-	// which wraps the underlying maps and directly looks up values.
-	attributes := make(map[string]any)
-	for name, attr := range input.Attributes {
-		value, err := c.getAttributeValue(attr)
-		if err != nil {
-			return false, nil, fmt.Errorf("attribute %s: %w", name, err)
-		}
-		domain, id := parseQualifiedName(name, input.Driver)
-		if attributes[domain] == nil {
-			attributes[domain] = make(map[string]any)
-		}
-		attributes[domain].(map[string]any)[id] = value
+func (c *CompilationResult) DeviceMatches(ctx context.Context, input Device) (bool, *cel.EvalDetails, error) {
+	attributes := &domainToAttributes{
+		typesFromEnv:        c.typesFromEnv,
+		adapter:             c.Environment.CELTypeAdapter(),
+		lookupUniqueStrings: input.LookupUniqueString,
+		emptyMapValue:       c.emptyMapVal,
+		attrs:               input.Attributes.Nested,
 	}
 
-	capacity := make(map[string]any)
-	for name, cap := range input.Capacity {
-		domain, id := parseQualifiedName(name, input.Driver)
-		if capacity[domain] == nil {
-			capacity[domain] = make(map[string]apiservercel.Quantity)
-		}
-		capacity[domain].(map[string]apiservercel.Quantity)[id] = apiservercel.Quantity{Quantity: &cap.Value}
+	capacity := &domainToCapacity{
+		lookupUniqueStrings: input.LookupUniqueString,
+		emptyMapValue:       c.emptyMapVal,
+		caps:                input.Capacity.Nested,
 	}
 
 	variables := map[string]any{
 		deviceVar: map[string]any{
 			driverVar:     input.Driver,
 			multiAllocVar: ptr.Deref(input.AllowMultipleAllocations, false),
-			attributesVar: newStringInterfaceMapWithDefault(c.Environment.CELTypeAdapter(), attributes, c.emptyMapVal),
-			capacityVar:   newStringInterfaceMapWithDefault(c.Environment.CELTypeAdapter(), capacity, c.emptyMapVal),
+			attributesVar: attributes,
+			capacityVar:   capacity,
 		},
 	}
 
@@ -380,6 +332,131 @@ func (c CompilationResult) DeviceMatches(ctx context.Context, input Device) (boo
 		return false, details, fmt.Errorf("CEL native result value should have been a bool, got instead: %T", resultAny)
 	}
 	return resultBool, details, nil
+}
+
+// EvaluateDerivedAttribute evaluates the compiled CEL expression as a derived attribute against a device,
+// returning the result using the same types as the attributes in draapi.Device or an error.
+func (c CompilationResult) EvaluateDerivedAttribute(ctx context.Context, input Device) (any, *cel.EvalDetails, error) {
+	attributes := &domainToAttributes{
+		typesFromEnv:        c.typesFromEnv,
+		adapter:             c.Environment.CELTypeAdapter(),
+		lookupUniqueStrings: input.LookupUniqueString,
+		emptyMapValue:       c.emptyMapVal,
+		attrs:               input.Attributes.Nested,
+	}
+
+	capacity := &domainToCapacity{
+		lookupUniqueStrings: input.LookupUniqueString,
+		emptyMapValue:       c.emptyMapVal,
+		caps:                input.Capacity.Nested,
+	}
+	variables := map[string]any{
+		deviceVar: map[string]any{
+			driverVar:     input.Driver,
+			multiAllocVar: ptr.Deref(input.AllowMultipleAllocations, false),
+			attributesVar: attributes,
+			capacityVar:   capacity,
+		},
+	}
+
+	result, details, err := c.Program.ContextEval(ctx, variables)
+	if err != nil {
+		if strings.Contains(err.Error(), "operation interrupted") && ctx.Err() != nil {
+			return nil, details, fmt.Errorf("%w: %w", err, context.Cause(ctx))
+		}
+		return nil, details, err
+	}
+
+	attr, err := valToDeviceAttribute(result)
+	if err != nil {
+		return nil, details, err
+	}
+	return attr, details, nil
+}
+
+func valToDeviceAttribute(val ref.Val) (any, error) {
+	switch v := val.Value().(type) {
+	case bool:
+		return v, nil
+	case int64:
+		return v, nil
+	case string:
+		return v, nil
+	case semver.Version:
+		return v, nil
+	}
+
+	if lister, ok := val.(traits.Lister); ok {
+		sz, ok := lister.Size().Value().(int64)
+		if !ok {
+			return nil, fmt.Errorf("expected list size to be int64, got %T", lister.Size().Value())
+		}
+
+		// CEL list sizes are int64, but Go slice lengths and indices must be int.
+		// Casting to int is safe (CEL lists won't practically exceed 32-bit int max)
+		// and simplifies slice allocation and index-based iteration (e.g. vals[i]).
+		// The CEL types.Int(i) cast would be required for lister.Get() regardless.
+		length := int(sz)
+		if length == 0 {
+			return []string{}, nil
+		}
+
+		first := lister.Get(types.Int(0))
+		switch first.Value().(type) {
+		case bool:
+			vals := make([]bool, length)
+			for i := range length {
+				elem := lister.Get(types.Int(i))
+				b, ok := elem.Value().(bool)
+				if !ok {
+					return nil, fmt.Errorf("expected list element at index %d to be bool, got %T", i, elem.Value())
+				}
+				vals[i] = b
+			}
+			return vals, nil
+
+		case int64:
+			vals := make([]int64, length)
+			for i := range length {
+				elem := lister.Get(types.Int(i))
+				v, ok := elem.Value().(int64)
+				if !ok {
+					return nil, fmt.Errorf("expected list element at index %d to be int, got %T", i, elem.Value())
+				}
+				vals[i] = v
+			}
+			return vals, nil
+
+		case string:
+			vals := make([]string, length)
+			for i := range length {
+				elem := lister.Get(types.Int(i))
+				s, ok := elem.Value().(string)
+				if !ok {
+					return nil, fmt.Errorf("expected list element at index %d to be string, got %T", i, elem.Value())
+				}
+				vals[i] = s
+			}
+			return vals, nil
+
+		case semver.Version:
+			vals := make([]semver.Version, length)
+			for i := range length {
+				elem := lister.Get(types.Int(i))
+				v, ok := elem.Value().(semver.Version)
+				if !ok {
+					return nil, fmt.Errorf("expected list element at index %d to be semver, got %T", i, elem.Value())
+				}
+				vals[i] = v
+			}
+			return vals, nil
+
+		default:
+			return nil, fmt.Errorf("unsupported list element type: %T", first.Value())
+		}
+	}
+
+	return nil, fmt.Errorf("unsupported CEL return type: %T", val.Value())
 }
 
 func newCompiler(features Features) *compiler {
@@ -514,16 +591,6 @@ func newCompiler(features Features) *compiler {
 				deviceTypeV136ConsumableCapacityListTypeAttributes,
 			},
 		},
-		{
-			IntroducedVersion: version.MajorMinor(1, 36),
-			FeatureEnabled: func() bool {
-				return features.EnableListTypeAttributes
-			},
-			EnvOptions: []cel.EnvOption{
-				// TODO(https://github.com/kubernetes/kubernetes/issues/140074): Remove in 1.38 when 1.36 support is dropped and includes is natively provided by Lists(ListsVersion(1)) starting in 1.37.
-				library.IncludesOption(),
-			},
-		},
 	}
 	envset, err := envset.Extend(versioned...)
 	if err != nil {
@@ -542,6 +609,7 @@ func newCompiler(features Features) *compiler {
 	return &compiler{
 		envset:        envset,
 		declaredTypes: declaredTypes,
+		features:      features,
 	}
 }
 
@@ -551,41 +619,361 @@ func withMaxElements(in *apiservercel.DeclType, maxElements uint64) *apiserverce
 	return &out
 }
 
-// parseQualifiedName splits into domain and identified, using the default domain
-// if the name does not contain one.
-func parseQualifiedName(name resourceapi.QualifiedName, defaultDomain string) (string, string) {
-	sep := strings.Index(string(name), "/")
-	if sep == -1 {
-		return defaultDomain, string(name)
+type domainToAttributes struct {
+	typesFromEnv
+	adapter             types.Adapter
+	emptyMapValue       ref.Val
+	lookupUniqueStrings func(string) draapi.UniqueString
+	attrs               map[draapi.UniqueString]map[draapi.UniqueString]any
+}
+
+func (m *domainToAttributes) Find(key ref.Val) (ref.Val, bool) {
+	strKey := key.ConvertToType(cel.StringType)
+	if strKey.Type() != cel.StringType {
+		return strKey, false
 	}
-	return string(name[0:sep]), string(name[sep+1:])
-}
-
-// newStringInterfaceMapWithDefault is like
-// https://pkg.go.dev/github.com/google/cel-go@v0.20.1/common/types#NewStringInterfaceMap,
-// except that looking up an unknown key returns a default value.
-func newStringInterfaceMapWithDefault(adapter types.Adapter, value map[string]any, defaultValue ref.Val) traits.Mapper {
-	return mapper{
-		Mapper:       types.NewStringInterfaceMap(adapter, value),
-		defaultValue: defaultValue,
-	}
-}
-
-type mapper struct {
-	traits.Mapper
-	defaultValue ref.Val
-}
-
-// Find wraps the mapper's Find so that a default empty map is returned when
-// the lookup did not find the entry.
-func (m mapper) Find(key ref.Val) (ref.Val, bool) {
-	value, found := m.Mapper.Find(key)
+	// This either returns the unique key for lookup in the device
+	// attributes or NullUniqueKey, which isn't going to be found.
+	// In that case we continue with returning the default value below,
+	// without actually converting the key (would need locking).
+	uniqueKey := m.lookupUniqueStrings(strKey.Value().(string))
+	value, found := m.attrs[uniqueKey]
 	if found {
-		return value, true
+		return &nameToAttributes{
+			typesFromEnv:         m.typesFromEnv,
+			adapter:              m.adapter,
+			makeUniqueAttrString: m.lookupUniqueStrings,
+			attrs:                value,
+		}, true
 	}
 
-	return m.defaultValue, true
+	return m.emptyMapValue, true
 }
+
+func (m *domainToAttributes) ConvertToNative(typeDesc reflect.Type) (any, error) {
+	// This shouldn't be needed for evaluating CEL expressions.
+	return nil, errors.New("not implemented")
+
+}
+
+func (m *domainToAttributes) ConvertToType(typeVal ref.Type) ref.Val {
+	switch typeVal {
+	case types.MapType:
+		return m
+	case types.TypeType:
+		return m.outerAttributesType.CelType()
+	}
+	return types.NewErr("type conversion error from '%s' to '%s'", m.outerAttributesType, typeVal)
+}
+
+func (m *domainToAttributes) Equal(other ref.Val) ref.Val {
+	otherMap, ok := other.(traits.Mapper)
+	if !ok {
+		return types.False
+	}
+	return equalMaps(m, otherMap)
+}
+
+// Type returns types.MapType, matching what a normal CEL map would report.
+// cel-go dispatches on this for e.g. string.format, so the declared,
+// schema-specific type (available via ConvertToType(types.TypeType)) must
+// not be used here.
+func (m *domainToAttributes) Type() ref.Type { return types.MapType }
+
+func (m *domainToAttributes) Value() any {
+	return m.attrs
+}
+
+func (m *domainToAttributes) Contains(key ref.Val) ref.Val {
+	val, found := m.Find(key)
+	if val == m.emptyMapValue {
+		// Not really, it was the default.
+		found = false
+	}
+	return types.Bool(found)
+}
+
+func (m *domainToAttributes) Get(key ref.Val) ref.Val {
+	val, found := m.Find(key)
+	if !found {
+		return types.ValOrErr(val, "no such key: %v", key)
+	}
+	return val
+}
+
+func (m *domainToAttributes) Iterator() traits.Iterator {
+	return &mapIterator{
+		mapKeys: reflect.ValueOf(m.attrs).MapRange(),
+		len:     len(m.attrs),
+	}
+}
+
+func (m *domainToAttributes) Size() ref.Val {
+	return types.Int(len(m.attrs))
+}
+
+// semverAdapter wraps a types.Adapter to box semver.Version values as
+// apiservercel.Semver, the type the semver CEL library functions expect.
+// It is used with types.NewDynamicList so that []semver.Version attributes
+// are boxed lazily, one element at a time, instead of all at once.
+type semverAdapter struct {
+	types.Adapter
+}
+
+func (a semverAdapter) NativeToValue(value any) ref.Val {
+	if v, ok := value.(semver.Version); ok {
+		return apiservercel.Semver{Version: v}
+	}
+	return a.Adapter.NativeToValue(value)
+}
+
+type nameToAttributes struct {
+	typesFromEnv
+	adapter              types.Adapter
+	makeUniqueAttrString func(string) draapi.UniqueString
+	attrs                map[draapi.UniqueString]any
+}
+
+func (m *nameToAttributes) Find(key ref.Val) (ref.Val, bool) {
+	strKey := key.ConvertToType(cel.StringType)
+	if strKey.Type() != cel.StringType {
+		return strKey, false
+	}
+	uniqueKey := m.makeUniqueAttrString(strKey.Value().(string))
+	value, found := m.attrs[uniqueKey]
+	if !found {
+		return nil, false
+	}
+
+	switch value := value.(type) {
+	case int64:
+		return types.Int(value), true
+	case bool:
+		return types.Bool(value), true
+	case string:
+		return types.String(value), true
+	case semver.Version:
+		return apiservercel.Semver{Version: value}, true
+	case []int64:
+		return types.NewDynamicList(m.adapter, value), true
+	case []bool:
+		return types.NewDynamicList(m.adapter, value), true
+	case []string:
+		return types.NewStringList(m.adapter, value), true
+	case []semver.Version:
+		// NewDynamicList converts elements lazily (only on Get), unlike
+		// building a []ref.Val of boxed apiservercel.Semver values up front,
+		// which would box every element even if the CEL expression never
+		// looks at most of them (e.g. a short-circuiting exists()).
+		return types.NewDynamicList(semverAdapter{Adapter: m.adapter}, value), true
+	case nil:
+		return types.NewErr("attribute %s: value is invalid or its type is not supported by this version", strKey), false
+	default:
+		return types.NewErr("internal error: missing support for value type %T", value), false
+	}
+}
+
+func (m *nameToAttributes) ConvertToNative(typeDesc reflect.Type) (any, error) {
+	// This shouldn't be needed for evaluating CEL expressions.
+	return nil, errors.New("not implemented")
+
+}
+
+func (m *nameToAttributes) ConvertToType(typeVal ref.Type) ref.Val {
+	switch typeVal {
+	case types.MapType:
+		return m
+	case types.TypeType:
+		return m.innerAttributesType.CelType()
+	}
+	return types.NewErr("type conversion error from '%s' to '%s'", m.innerAttributesType, typeVal)
+}
+
+func (m *nameToAttributes) Equal(other ref.Val) ref.Val {
+	otherMap, ok := other.(traits.Mapper)
+	if !ok {
+		return types.False
+	}
+	return equalMaps(m, otherMap)
+}
+
+// Type returns types.MapType; see domainToAttributes.Type for why.
+func (m *nameToAttributes) Type() ref.Type { return types.MapType }
+
+func (m *nameToAttributes) Value() any {
+	return m.attrs
+}
+
+func (m *nameToAttributes) Contains(key ref.Val) ref.Val {
+	_, found := m.Find(key)
+	return types.Bool(found)
+}
+
+func (m *nameToAttributes) Get(key ref.Val) ref.Val {
+	val, found := m.Find(key)
+	if !found {
+		return types.ValOrErr(val, "no such key: %v", key)
+	}
+	return val
+}
+
+func (m *nameToAttributes) Iterator() traits.Iterator {
+	return &mapIterator{
+		mapKeys: reflect.ValueOf(m.attrs).MapRange(),
+		len:     len(m.attrs),
+	}
+}
+
+func (m *nameToAttributes) Size() ref.Val {
+	return types.Int(len(m.attrs))
+}
+
+// domainToCapacity is a CEL map proxy for device.capacity[<domain>].
+// Lookup by domain returns a nameToCapacity for the inner name→Quantity map.
+// Lookup of an unknown domain returns emptyMapValue (an empty map).
+type domainToCapacity struct {
+	lookupUniqueStrings func(string) draapi.UniqueString
+	emptyMapValue       ref.Val
+	caps                map[draapi.UniqueString]map[draapi.UniqueString]*draapi.DeviceCapacity
+}
+
+func (m *domainToCapacity) Find(key ref.Val) (ref.Val, bool) {
+	strKey := key.ConvertToType(cel.StringType)
+	if strKey.Type() != cel.StringType {
+		return strKey, false
+	}
+	uniqueKey := m.lookupUniqueStrings(strKey.Value().(string))
+	inner, found := m.caps[uniqueKey]
+	if found {
+		return &nameToCapacity{
+			lookupUniqueStrings: m.lookupUniqueStrings,
+			caps:                inner,
+		}, true
+	}
+	return m.emptyMapValue, true
+}
+
+func (m *domainToCapacity) ConvertToNative(typeDesc reflect.Type) (any, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (m *domainToCapacity) ConvertToType(typeVal ref.Type) ref.Val {
+	switch typeVal {
+	case types.MapType:
+		return m
+	case types.TypeType:
+		return outerCapacityMapType.CelType()
+	}
+	return types.NewErr("type conversion error from '%s' to '%s'", outerCapacityMapType, typeVal)
+}
+
+func (m *domainToCapacity) Equal(other ref.Val) ref.Val {
+	otherMap, ok := other.(traits.Mapper)
+	if !ok {
+		return types.False
+	}
+	return equalMaps(m, otherMap)
+}
+
+// Type returns types.MapType; see domainToAttributes.Type for why.
+func (m *domainToCapacity) Type() ref.Type { return types.MapType }
+
+func (m *domainToCapacity) Value() any { return m.caps }
+
+func (m *domainToCapacity) Contains(key ref.Val) ref.Val {
+	val, found := m.Find(key)
+	if val == m.emptyMapValue {
+		found = false
+	}
+	return types.Bool(found)
+}
+
+func (m *domainToCapacity) Get(key ref.Val) ref.Val {
+	val, found := m.Find(key)
+	if !found {
+		return types.ValOrErr(val, "no such key: %v", key)
+	}
+	return val
+}
+
+func (m *domainToCapacity) Iterator() traits.Iterator {
+	return &mapIterator{
+		mapKeys: reflect.ValueOf(m.caps).MapRange(),
+		len:     len(m.caps),
+	}
+}
+
+func (m *domainToCapacity) Size() ref.Val { return types.Int(len(m.caps)) }
+
+// nameToCapacity is a CEL map proxy for device.capacity[<domain>][<name>].
+type nameToCapacity struct {
+	lookupUniqueStrings func(string) draapi.UniqueString
+	caps                map[draapi.UniqueString]*draapi.DeviceCapacity
+}
+
+func (m *nameToCapacity) Find(key ref.Val) (ref.Val, bool) {
+	strKey := key.ConvertToType(cel.StringType)
+	if strKey.Type() != cel.StringType {
+		return strKey, false
+	}
+	uniqueKey := m.lookupUniqueStrings(strKey.Value().(string))
+	cap, found := m.caps[uniqueKey]
+	if !found {
+		return nil, false
+	}
+	// cap is already a pointer into the heap-allocated DeviceCapacity, so this
+	// wraps the existing resource.Quantity without copying it.
+	return apiservercel.Quantity{Quantity: &cap.Value}, true
+}
+
+func (m *nameToCapacity) ConvertToNative(typeDesc reflect.Type) (any, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (m *nameToCapacity) ConvertToType(typeVal ref.Type) ref.Val {
+	switch typeVal {
+	case types.MapType:
+		return m
+	case types.TypeType:
+		return innerCapacityMapType.CelType()
+	}
+	return types.NewErr("type conversion error from '%s' to '%s'", innerCapacityMapType, typeVal)
+}
+
+func (m *nameToCapacity) Equal(other ref.Val) ref.Val {
+	otherMap, ok := other.(traits.Mapper)
+	if !ok {
+		return types.False
+	}
+	return equalMaps(m, otherMap)
+}
+
+// Type returns types.MapType; see domainToAttributes.Type for why.
+func (m *nameToCapacity) Type() ref.Type { return types.MapType }
+
+func (m *nameToCapacity) Value() any { return m.caps }
+
+func (m *nameToCapacity) Contains(key ref.Val) ref.Val {
+	_, found := m.Find(key)
+	return types.Bool(found)
+}
+
+func (m *nameToCapacity) Get(key ref.Val) ref.Val {
+	val, found := m.Find(key)
+	if !found {
+		return types.ValOrErr(val, "no such key: %v", key)
+	}
+	return val
+}
+
+func (m *nameToCapacity) Iterator() traits.Iterator {
+	return &mapIterator{
+		mapKeys: reflect.ValueOf(m.caps).MapRange(),
+		len:     len(m.caps),
+	}
+}
+
+func (m *nameToCapacity) Size() ref.Val { return types.Int(len(m.caps)) }
 
 // sizeEstimator tells the cost estimator the maximum size of maps, strings, or lists accessible through the `device` variable.
 // Without this, the maximum string size of e.g. `device.attributes["dra.example.com"].services` would be unknown.
@@ -648,5 +1036,138 @@ func (s *sizeEstimator) EstimateSize(element checker.AstNode) (res *checker.Size
 }
 
 func (s *sizeEstimator) EstimateCallCost(function, overloadID string, target *checker.AstNode, args []checker.AstNode) *checker.CallEstimate {
+	return nil
+}
+
+// validateOutputType checks that the CEL expression output type t is valid.
+// For derived attributes, it must evaluate to a primitive scalar or a list
+// of those scalars. For device selector expressions, it must evaluate to a
+// boolean or match the attribute type. The types parameter should contain
+// the pre-calculated types from the CEL environment.
+func (c compiler) validateOutputType(types typesFromEnv, t *cel.Type, envType environment.Type, isDerivedAttribute bool) *apiservercel.Error {
+	// Scenario: Derived attributes.
+	// They must evaluate to primitive scalars or lists of those scalars to
+	// ensure they can be matched by the scheduler using basic equality or
+	// disjointness comparisons.
+	if isDerivedAttribute {
+		// For stored expressions, we always allow 'lists' to prevent breaking
+		// existing objects if the feature gate is disabled after previously
+		// being enabled.
+		allowListType := c.features.EnableListTypeAttributes || envType == environment.StoredExpressions
+		if c.isAllowedDerivedAttributeType(t, allowListType) {
+			return nil
+		}
+		detail := "must evaluate to a primitive scalar (string, integer, boolean, semver), not %v"
+		if allowListType {
+			detail = "must evaluate to a primitive scalar (string, integer, boolean, semver) or a list of these scalars, not %v"
+		}
+		return &apiservercel.Error{
+			Type:   apiservercel.ErrorTypeInvalid,
+			Detail: fmt.Sprintf(detail, t.String()),
+		}
+	}
+
+	// Scenario: Device selector expressions.
+
+	expectedReturnType := cel.BoolType
+	if t.IsExactType(expectedReturnType) || t.IsExactType(types.attributeType.CelType()) {
+		return nil
+	}
+	return &apiservercel.Error{
+		Type:   apiservercel.ErrorTypeInvalid,
+		Detail: fmt.Sprintf("must evaluate to %v or the unknown type, not %v", expectedReturnType.String(), t.String()),
+	}
+}
+
+func (c compiler) isAllowedDerivedAttributeType(t *cel.Type, allowListType bool) bool {
+	if c.isAllowedDerivedAttributeElementType(t) {
+		return true
+	}
+	// A list in CEL is a unary generic type parameterized by exactly 1
+	// type parameter (the element type). We check that the length is 1
+	// to ensure it is a valid list and to safely access the element type.
+	if allowListType && t.TypeName() == "list" && len(t.Parameters()) == 1 {
+		return c.isAllowedDerivedAttributeElementType(t.Parameters()[0])
+	}
+	return false
+}
+
+func (c compiler) isAllowedDerivedAttributeElementType(t *cel.Type) bool {
+	return t.IsExactType(cel.BoolType) ||
+		t.IsExactType(cel.IntType) ||
+		t.IsExactType(cel.StringType) ||
+		t.IsExactType(cel.AnyType) ||
+		t.IsExactType(cel.DynType) ||
+		t.IsExactType(apiservercel.SemverType)
+}
+
+func equalMaps(a, b traits.Mapper) ref.Val {
+	if a.Size() != b.Size() {
+		return types.False
+	}
+	it := a.Iterator()
+	for it.HasNext() == types.True {
+		key := it.Next()
+		thisVal, found := a.Find(key)
+		if !found {
+			// thisVal may still carry an error (e.g. an unsupported
+			// attribute value type), which must not be dropped.
+			return types.ValOrErr(thisVal, "no such key: %v", key)
+		}
+		otherVal, found := b.Find(key)
+		if !found {
+			return types.False
+		}
+		valEq := types.Equal(thisVal, otherVal)
+		if types.IsError(valEq) {
+			return valEq
+		}
+		if valEq != types.True {
+			return types.False
+		}
+	}
+	return types.True
+}
+
+// mapIterator iterates over a Go map with draapi.UniqueString as keys via reflection.
+// It's based on baseIterator and mapIterator:
+// - https://github.com/cel-expr/cel-go/blob/a4d0d643deeea6408654de2ec9944895d23f36a5/common/types/iterator.go#L30-L55
+// - https://github.com/cel-expr/cel-go/blob/a82c68b770ac0cb67f7b4f76166827c14b145eb8/common/types/map.go#L922-L943
+type mapIterator struct {
+	mapKeys *reflect.MapIter
+	cursor  int
+	len     int
+}
+
+func (*mapIterator) ConvertToNative(typeDesc reflect.Type) (any, error) {
+	return nil, fmt.Errorf("type conversion on iterators not supported")
+}
+
+func (*mapIterator) ConvertToType(typeVal ref.Type) ref.Val {
+	return types.NewErr("no such overload")
+}
+
+func (*mapIterator) Equal(other ref.Val) ref.Val {
+	return types.NewErr("no such overload")
+}
+
+func (*mapIterator) Type() ref.Type {
+	return types.IteratorType
+}
+
+func (*mapIterator) Value() any {
+	return nil
+}
+
+func (it *mapIterator) HasNext() ref.Val {
+	return types.Bool(it.cursor < it.len)
+}
+
+func (it *mapIterator) Next() ref.Val {
+	if it.HasNext() == types.True && it.mapKeys.Next() {
+		it.cursor++
+		refKey := it.mapKeys.Key()
+		return types.String(refKey.Interface().(draapi.UniqueString).String())
+	}
 	return nil
 }

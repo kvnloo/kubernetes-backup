@@ -38,9 +38,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	cgoresource "k8s.io/client-go/kubernetes/typed/resource/v1"
+	metadatav1alpha1 "k8s.io/dynamic-resource-allocation/api/metadata/v1alpha1"
+	metadatav1beta1 "k8s.io/dynamic-resource-allocation/api/metadata/v1beta1"
 	draclient "k8s.io/dynamic-resource-allocation/client"
 	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
+	drahealthv1 "k8s.io/kubelet/pkg/apis/dra-health/v1"
 	drahealthv1alpha1 "k8s.io/kubelet/pkg/apis/dra-health/v1alpha1"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 	drapbv1beta1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
@@ -53,11 +56,11 @@ const (
 	// KubeletRegistryDir is the default for [RegistrarDirectoryPath]
 	KubeletRegistryDir = "/var/lib/kubelet/plugins_registry"
 
-	// unixPathMax is the maximum length of an AF_UNIX socket path on Linux.
+	// unixPathMax is the size of the AF_UNIX sun_path field on Linux.
 	unixPathMax = 108
 
 	// rollingUpdateUIDHashBytes is how much of the SHA-256 digest of a pod UID
-	// is base64-encoded when the full UID does not fit in the registration socket
+	// is base64-encoded when the full UID does not fit in a rolling-update socket
 	// path. 8 bytes (64 bits) is ample for node-local uniqueness during rolling
 	// updates.
 	rollingUpdateUIDHashBytes = 8
@@ -71,7 +74,7 @@ const (
 
 // RollingUpdateRegistrarSocketFile returns a kubelet plugin registration socket
 // basename for rolling updates. The full path path.Join(registryDir, basename)
-// must fit within unixPathMax bytes.
+// must be shorter than unixPathMax bytes to leave room for the terminating NUL.
 //
 // The basename is chosen in order of preference:
 //  1. <driver name>-<pod UID>-reg.sock
@@ -87,11 +90,26 @@ func RollingUpdateRegistrarSocketFile(registryDir, driverName string, podUID typ
 		"dra-" + base64.RawURLEncoding.EncodeToString(driverUIDHash[:rollingUpdateRegistrarSocketHashBytes]) + "-reg.sock",
 	}
 	for _, basename := range candidates {
-		if len(path.Join(registryDir, basename)) <= unixPathMax {
+		if len(path.Join(registryDir, basename)) < unixPathMax {
 			return basename
 		}
 	}
 	return candidates[len(candidates)-1]
+}
+
+// rollingUpdatePluginSocketFile returns the automatic DRA service socket
+// basename for rolling updates. Keep the pod UID visible when possible. The
+// fallback omits the ".sock" suffix so that the shortened basename also fits
+// with the longest valid driver name under the default plugin directory.
+func rollingUpdatePluginSocketFile(pluginDir string, podUID types.UID) string {
+	uid := string(podUID)
+	basename := "dra-" + uid + ".sock"
+	if len(path.Join(pluginDir, basename)) < unixPathMax {
+		return basename
+	}
+
+	uidHash := sha256Sum(uid)
+	return "dra-" + base64.RawURLEncoding.EncodeToString(uidHash[:rollingUpdateUIDHashBytes])
 }
 
 func sha256Sum(data string) [32]byte {
@@ -120,13 +138,24 @@ type DRAPlugin interface {
 	//
 	// This call must be idempotent because the kubelet might have to ask
 	// for preparation multiple times, for example if it gets restarted.
+	// DRA drivers can rely on it being called after a node reboot
+	// and before the kubelet restarts application pods, so this call is
+	// a good place to verify that everything is really ready.
 	//
 	// A DRA driver should verify that all devices listed in a
 	// [resourceapi.DeviceRequestAllocationResult] are not already in use
 	// for some other ResourceClaim. Kubernetes tries very hard to ensure
 	// that, but if something went wrong, then the DRA driver is the last
 	// line of defense against using the same device for two different
-	// unrelated workloads.
+	// unrelated workloads. Real-world scenarios in which this can occur:
+	//   - Pod force-deletion (such as via kubectl delete pod --force --grace-period=0)
+	//   - Node loss
+	// In these cases, the control-plane record can be removed immediately while
+	// node-level teardown runs asynchronously. This can lead to a race condition
+	// where a replacement pod's claim is prepared before the previous container
+	// has fully stopped. Because Kubernetes cannot guarantee exclusive device
+	// handoff in this scenario, the DRA driver must enforce idempotence and device
+	// exclusivity to prevent concurrent preparation.
 	//
 	// If an error is returned, the result is ignored. Otherwise the result
 	// must have exactly one entry for each claim, identified by the UID of
@@ -179,6 +208,9 @@ type DRAPlugin interface {
 	// and then to exit the process if the error is fatal.
 	// Ideally the process should shut down gracefully, which can be
 	// achieved by canceling the main context of the DRA driver.
+	// HandleError may call [Helper.PublishResources] to replace the
+	// resources. It must not call [Helper.Stop], which may wait for
+	// HandleError to return.
 	//
 	// Fatal errors can be distinguished from recoverable errors via
 	//    errors.Is(err, kubeletplugin.ErrRecoverable)
@@ -189,6 +221,32 @@ type DRAPlugin interface {
 	// - dropped fields (see [resourceslice.DroppedFieldsError])
 	// - validation errors (see [apierrors.IsInvalid])
 	HandleError(ctx context.Context, err error, msg string)
+
+	// WatchHealthStatus reports the health of the driver's devices to the
+	// kubelet. Send an initial [DeviceHealthReport] covering all devices,
+	// then a new report whenever the health of a device changes, until ctx
+	// is canceled; then return nil. The method may be called again after a
+	// previous call returned, for example when the kubelet reconnects.
+	//
+	// The kubelet reports a device's health as unknown when it was not
+	// refreshed within the device's [DeviceHealth.HealthCheckTimeout]
+	// (30 seconds by default), so re-send reports within that window even
+	// when nothing changed. Reports may also cover a subset of devices,
+	// see [DeviceHealthReport].
+	//
+	// Sending must not block indefinitely when ctx is canceled:
+	//
+	//	select {
+	//	case <-ctx.Done():
+	//		return nil
+	//	case reports <- report:
+	//	}
+	//
+	// A driver which does not support health reporting must return
+	// [ErrHealthNotSupported] promptly without sending anything, or turn
+	// the service off entirely with the [HealthService] option, in which
+	// case WatchHealthStatus is never called.
+	WatchHealthStatus(ctx context.Context, reports chan<- DeviceHealthReport) error
 }
 
 // ErrRecoverable distinguishes recoverable errors from those errors which are fatal
@@ -410,9 +468,9 @@ func PluginListener(listen func(ctx context.Context, path string) (net.Listener,
 // in parallel while a newer instance replaces the older. When enabled, both
 // instances must share the same plugin data directory and driver name.
 // They create different registration sockets (and DRA gRPC sockets) so the
-// kubelet can connect to both at the same time. The default registration socket
-// basename is chosen to fit within AF_UNIX path limits (see
-// [RollingUpdateRegistrarSocketFile]).
+// kubelet can connect to both at the same time. Automatic socket basenames are
+// shortened when necessary to keep the default paths within AF_UNIX limits
+// (see [RollingUpdateRegistrarSocketFile] for registration socket naming).
 //
 // There is no guarantee which of the two instances are used by kubelet.
 // For example, it can happen that a claim gets prepared by one instance
@@ -563,6 +621,51 @@ func DRAService(enabled bool) Option {
 	}
 }
 
+// HealthService controls whether the optional DRAResourceHealth gRPC service
+// is advertised to the kubelet and served. It's on by default.
+//
+// Disabling it allows a driver to implement [DRAPlugin.WatchHealthStatus] but
+// turn off device health reporting, for example behind its own configuration
+// flag. When disabled, the kubelet does not subscribe to health updates and
+// [DRAPlugin.WatchHealthStatus] is never called.
+func HealthService(enabled bool) Option {
+	return func(o *options) error {
+		o.healthService = enabled
+		return nil
+	}
+}
+
+// HealthV1 explicitly chooses whether the DRAResourceHealth gRPC API
+// v1 gets enabled. True by default. Only has an effect when the health
+// service itself is enabled (see [HealthService]).
+//
+// This is used in Kubernetes for end-to-end testing. The default should
+// be fine for DRA drivers.
+func HealthV1(enabled bool) Option {
+	return func(o *options) error {
+		o.healthV1 = enabled
+		return nil
+	}
+}
+
+// HealthV1alpha1 chooses whether the DRAResourceHealth gRPC API v1alpha1
+// gets served in addition to v1. True by default, so that kubelets from
+// releases where only v1alpha1 existed (1.36 and older) can consume device
+// health. Only has an effect when the health service itself is enabled
+// (see [HealthService]).
+//
+// This is used in Kubernetes for end-to-end testing. The default should
+// be fine for DRA drivers.
+//
+// TODO(harche): remove this option and the v1alpha1 serving support in the
+// 1.40 era, when kubelet 1.36 is no longer within the supported version skew.
+func HealthV1alpha1(enabled bool) Option {
+	return func(o *options) error {
+		o.healthV1alpha1 = enabled
+		return nil
+	}
+}
+
 // ReconcilePoolWithName limits reconciliation to slices with Spec.Pool.Name
 // equal to name.
 //
@@ -570,6 +673,10 @@ func DRAService(enabled bool) Option {
 // Spec.Pool.Name and does not set Spec.NodeName (even for Node owners).
 // This enables node-owned slices that remain cluster-visible via
 // NodeSelector or AllNodes.
+//
+// Other pools passed to [Helper.PublishResources] are reported through
+// [DRAPlugin.HandleError] and are not published. If the resources do not
+// have the pool with this name, its ResourceSlices get deleted.
 //
 // Beware that this has a performance impact on the cluster
 // because all nodes have to receive all ResourceSlices of
@@ -580,6 +687,19 @@ func DRAService(enabled bool) Option {
 func ReconcilePoolWithName(name string) Option {
 	return func(o *options) error {
 		o.reconcilePoolWithName = name
+		return nil
+	}
+}
+
+// ValidateQualifiedNames enables or disables rejecting attribute and capacity
+// names that are redundantly qualified with the driver's own domain (e.g.
+// "<driverName>/foo" instead of just "foo"). See
+// [resourceslice.Options.ValidateQualifiedNames] for details.
+//
+// Enabled by default.
+func ValidateQualifiedNames(enabled bool) Option {
+	return func(o *options) error {
+		o.validateQualifiedNames = &enabled
 		return nil
 	}
 }
@@ -595,21 +715,28 @@ func ReconcilePoolWithName(name string) Option {
 // and uses the first object whose apiVersion it understands, similar to how
 // clients negotiate API versions with the API server.
 //
-// Use [MetadataVersions] to control which API versions are serialized.
-func EnableDeviceMetadata(enabled bool) Option {
+// When enabled, the version(s) used for encoding the metadata must be
+// specified explicitly:
+//   - At least the latest version must be used.
+//   - Older versions may be used. This can be useful to support
+//     consumers that haven't been updated yet to support the latest
+//     version.
+//   - Versions are written in the order listed here.
+//
+// At the moment, []schema.GroupVersion{metadatav1beta1.SchemeGroupVersion}
+// is the latest version, from k8s.io/dynamic-resource-allocation/api/metadata/v1beta1.
+// When the feature graduates to GA, DRA drivers have to be updated to include
+// the v1 version in their EnableDeviceMetadata call or they will encounter a runtime
+// error when the versions are validated during startup.
+//
+// The latest version is intentionally not exported as a variable in this
+// package because then a DRA driver using only it would become incompatible to
+// older consumers when that variable gets bumped to the next version and the
+// DRA driver updates the package. This would only show up when explicitly
+// testing with an older consumer.
+func EnableDeviceMetadata(enabled bool, versions []schema.GroupVersion) Option {
 	return func(o *options) error {
 		o.enableDeviceMetadata = enabled
-		return nil
-	}
-}
-
-// MetadataVersions sets the API versions to serialize when the device
-// metadata feature is enabled. If not specified, the current version
-// (v1alpha1) is used.
-//
-// This has no effect unless [EnableDeviceMetadata] is also set to true.
-func MetadataVersions(versions ...schema.GroupVersion) Option {
-	return func(o *options) error {
 		o.metadataVersions = versions
 		return nil
 	}
@@ -731,13 +858,6 @@ func MetadataFileOps(ops MetadataFileOperations) Option {
 	}
 }
 
-// TODO(KEP #5304): Decide on a version negotiation strategy before exiting alpha
-// so that adding new versions does not break existing consumers, until then
-// defaulting is empty.
-func defaultMetadataVersions() []schema.GroupVersion {
-	return []schema.GroupVersion{}
-}
-
 type options struct {
 	logger                     klog.Logger
 	grpcVerbosity              int
@@ -758,8 +878,11 @@ type options struct {
 	nodeV1                     bool
 	registrationService        bool
 	draService                 bool
-	healthService              *bool
+	healthService              bool
+	healthV1alpha1             bool
+	healthV1                   bool
 	reconcilePoolWithName      string
+	validateQualifiedNames     *bool
 	enableDeviceMetadata       bool
 	metadataVersions           []schema.GroupVersion
 	cdiDir                     string
@@ -772,21 +895,22 @@ type Helper struct {
 	// backgroundCtx is for activities that are started later.
 	backgroundCtx context.Context
 	// cancel cancels the backgroundCtx.
-	cancel                func(cause error)
-	wg                    sync.WaitGroup
-	registrar             *nodeRegistrar
-	pluginServer          *grpcServer
-	plugin                DRAPlugin
-	driverName            string
-	nodeName              string
-	nodeUID               types.UID
-	kubeClient            kubernetes.Interface
-	resourceClient        cgoresource.ResourceV1Interface
-	serialize             bool
-	grpcMutex             sync.Mutex
-	grpcLockFilePath      string
-	reconcilePoolWithName string
-	metadataWriter        *metadataWriter
+	cancel                 func(cause error)
+	wg                     sync.WaitGroup
+	registrar              *nodeRegistrar
+	pluginServer           *grpcServer
+	plugin                 DRAPlugin
+	driverName             string
+	nodeName               string
+	nodeUID                types.UID
+	kubeClient             kubernetes.Interface
+	resourceClient         cgoresource.ResourceV1Interface
+	serialize              bool
+	grpcMutex              sync.Mutex
+	grpcLockFilePath       string
+	reconcilePoolWithName  string
+	validateQualifiedNames *bool
+	metadataWriter         *metadataWriter
 
 	// Information about resource publishing changes concurrently and thus
 	// must be protected by the mutex. The controller gets started only
@@ -819,6 +943,9 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 		},
 		draService:          true,
 		registrationService: true,
+		healthService:       true,
+		healthV1:            true,
+		healthV1alpha1:      true,
 	}
 	for _, option := range opts {
 		if err := option(&o); err != nil {
@@ -835,10 +962,6 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 	if o.rollingUpdateUID != "" && o.pluginRegistrationEndpoint.file != "" {
 		return nil, errors.New("rolling updates and explicit registration socket filename are mutually exclusive")
 	}
-	uidPart := ""
-	if o.rollingUpdateUID != "" {
-		uidPart = "-" + string(o.rollingUpdateUID)
-	}
 	if o.pluginRegistrationEndpoint.file == "" {
 		if o.rollingUpdateUID != "" {
 			o.pluginRegistrationEndpoint.file = RollingUpdateRegistrarSocketFile(o.pluginRegistrationEndpoint.dir, o.driverName, o.rollingUpdateUID)
@@ -850,18 +973,23 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 		o.pluginDataDirectoryPath = path.Join(KubeletPluginsDir, o.driverName)
 	}
 	if o.pluginSocket == "" {
-		o.pluginSocket = "dra" + uidPart + ".sock" // "dra" is hard-coded. The directory is unique, so we get a unique full path also without the UID.
+		if o.rollingUpdateUID != "" {
+			o.pluginSocket = rollingUpdatePluginSocketFile(o.pluginDataDirectoryPath, o.rollingUpdateUID)
+		} else {
+			o.pluginSocket = "dra.sock" // "dra" is hard-coded. The directory is unique, so we get a unique full path also without the UID.
+		}
 	}
 
 	d := &Helper{
-		driverName:            o.driverName,
-		nodeName:              o.nodeName,
-		nodeUID:               o.nodeUID,
-		kubeClient:            o.kubeClient,
-		resourceClient:        draclient.New(o.kubeClient),
-		serialize:             o.serialize,
-		plugin:                plugin,
-		reconcilePoolWithName: o.reconcilePoolWithName,
+		driverName:             o.driverName,
+		nodeName:               o.nodeName,
+		nodeUID:                o.nodeUID,
+		kubeClient:             o.kubeClient,
+		resourceClient:         draclient.New(o.kubeClient),
+		serialize:              o.serialize,
+		plugin:                 plugin,
+		reconcilePoolWithName:  o.reconcilePoolWithName,
+		validateQualifiedNames: o.validateQualifiedNames,
 	}
 	if o.rollingUpdateUID != "" {
 		dir := o.pluginDataDirectoryPath
@@ -878,7 +1006,22 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 		}
 		versions := o.metadataVersions
 		if len(versions) == 0 {
-			versions = defaultMetadataVersions()
+			return nil, errors.New("metadata versions must be explicitly selected in EnableDeviceMetadata, none chosen")
+		}
+		haveLatest := false
+		for _, version := range versions {
+			switch version {
+			case metadatav1beta1.SchemeGroupVersion:
+				haveLatest = true
+			case metadatav1alpha1.SchemeGroupVersion:
+			// TODO: when removing this version, enable this error:
+			// return nil, fmt.Errorf(`metadata version "metadata.resource.k8s.io/v1alpha1" is no longer supported`)
+			default:
+				return nil, fmt.Errorf("metadata version %q is not supported", version)
+			}
+		}
+		if !haveLatest {
+			return nil, fmt.Errorf("the latest metadata version is %s (= metadatav1beta1.SchemeGroupVersion) and must be enabled explicitly", metadatav1beta1.SchemeGroupVersion)
 		}
 		mw, err := newMetadataWriter(o.driverName, o.pluginDataDirectoryPath, cdiDir, versions, defaultMetadataFileOperations(o.metadataFileOps))
 		if err != nil {
@@ -917,14 +1060,38 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 	if o.nodeV1beta1 {
 		supportedServices = append(supportedServices, drapbv1beta1.DRAPluginService)
 	}
-	// Check if the plugin implements the DRAResourceHealth service.
-	if _, ok := plugin.(drahealthv1alpha1.DRAResourceHealthServer); ok {
-		// If it does, add it to the list of services this plugin supports.
-		logger.V(5).Info("detected v1alpha1.DRAResourceHealth gRPC service")
-		supportedServices = append(supportedServices, drahealthv1alpha1.DRAResourceHealth_ServiceDesc.ServiceName)
-	}
+	// The health service is an add-on: without at least one DRA gRPC API
+	// version the kubelet cannot use the driver, so fail fast before
+	// advertising anything else.
 	if len(supportedServices) == 0 {
 		return nil, errors.New("no supported DRA gRPC API is implemented and enabled")
+	}
+	// Advertise the DRAResourceHealth service unless turned off with
+	// HealthService(false). Drivers implement the version-neutral
+	// [DRAPlugin.WatchHealthStatus] method; the helper serves both the newest
+	// (v1) gRPC API and the older v1alpha1 API (via a conversion wrapper)
+	// so the kubelet can pick the most recent version it supports. This enables
+	// graceful migration of DRA drivers across health API versions without
+	// requiring source changes in the driver.
+	//
+	// A driver which does not support health reporting returns
+	// ErrHealthNotSupported from WatchHealthStatus; the helper then fails the
+	// kubelet's stream with Unimplemented, which tells the kubelet to stop
+	// watching.
+	//
+	// Advertisement is intentionally independent of o.draService: in split
+	// deployments the registrar instance (DRAService(false)) advertises
+	// services which a separate service instance provides on the shared
+	// endpoint.
+	if o.healthService {
+		if o.healthV1 {
+			logger.V(5).Info("advertising v1.DRAResourceHealth gRPC service")
+			supportedServices = append(supportedServices, drahealthv1.DRAResourceHealthService)
+		}
+		if o.healthV1alpha1 {
+			logger.V(5).Info("advertising v1alpha1.DRAResourceHealth gRPC service")
+			supportedServices = append(supportedServices, drahealthv1alpha1.DRAResourceHealthService)
+		}
 	}
 	draEndpoint := endpoint{
 		dir:        o.pluginDataDirectoryPath,
@@ -954,10 +1121,19 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 					drapbv1beta1.RegisterDRAPluginServer(grpcServer, drapbv1beta1.V1ServerWrapper{DRAPluginServer: &nodePluginImplementation{Helper: d}})
 				}
 
-				if heatlhServer, ok := d.plugin.(drahealthv1alpha1.DRAResourceHealthServer); ok {
-					if o.healthService == nil || *o.healthService {
+				if o.healthService {
+					// The helper implements the versioned gRPC servers itself
+					// by calling the driver's version-neutral WatchHealthStatus.
+					healthServer := &healthServerBridge{plugin: d.plugin}
+					if o.healthV1 {
+						logger.V(5).Info("registering v1.DRAResourceHealth gRPC service")
+						drahealthv1.RegisterDRAResourceHealthServer(grpcServer, healthServer)
+					}
+					if o.healthV1alpha1 {
+						// Also serve the older v1alpha1 API by converting
+						// the v1 responses on the fly.
 						logger.V(5).Info("registering v1alpha1.DRAResourceHealth gRPC service")
-						drahealthv1alpha1.RegisterDRAResourceHealthServer(grpcServer, heatlhServer)
+						drahealthv1alpha1.RegisterDRAResourceHealthServer(grpcServer, drahealthv1.V1ServerWrapper{Server: healthServer})
 					}
 				}
 			},
@@ -1000,10 +1176,12 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 		d.pluginServer.stop()
 		d.registrar.stop()
 
-		// d.resourceSliceController is set concurrently.
+		// d.resourceSliceController is set concurrently. Stop waits for
+		// HandleError, which may call PublishResources and lock d.mutex.
 		d.mutex.Lock()
-		d.resourceSliceController.Stop()
+		controller := d.resourceSliceController
 		d.mutex.Unlock()
+		controller.Stop()
 	}()
 
 	return d, nil
@@ -1094,7 +1272,8 @@ func (d *Helper) PublishResources(_ context.Context, resources resourceslice.Dri
 					// -> all errors are recoverable.
 					d.plugin.HandleError(ctx, recoverableError{error: err}, msg)
 				},
-				ReconcilePoolWithName: d.reconcilePoolWithName,
+				ReconcilePoolWithName:  d.reconcilePoolWithName,
+				ValidateQualifiedNames: d.validateQualifiedNames,
 			}); err != nil {
 			return fmt.Errorf("start ResourceSlice controller: %w", err)
 		}
@@ -1111,8 +1290,7 @@ func (d *Helper) RegistrationStatus() *registerapi.RegistrationStatus {
 	if d.registrar == nil {
 		return nil
 	}
-	// TODO: protect against concurrency issues.
-	return d.registrar.status
+	return d.registrar.status.Load()
 }
 
 // SetGetInfoError configures the registration server to make

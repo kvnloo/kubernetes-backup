@@ -27,13 +27,17 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apiserver/pkg/util/feature"
+	resourcehelper "k8s.io/component-helpers/resource"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	corev1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
+	"k8s.io/kubernetes/pkg/features"
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/cm/containermap"
 	"k8s.io/kubernetes/pkg/kubelet/cm/memorymanager/state"
+	cmqos "k8s.io/kubernetes/pkg/kubelet/cm/qos"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
@@ -52,8 +56,8 @@ type runtimeService interface {
 
 type sourcesReadyStub struct{}
 
-func (s *sourcesReadyStub) AddSource(source string) {}
-func (s *sourcesReadyStub) AllReady() bool          { return true }
+func (s *sourcesReadyStub) AddSource(_ string) {}
+func (s *sourcesReadyStub) AllReady() bool     { return true }
 
 // Manager interface provides methods for Kubelet to manage pod memory.
 type Manager interface {
@@ -96,6 +100,16 @@ type Manager interface {
 
 	// GetMemory returns the memory allocated by a container from NUMA nodes
 	GetMemory(logger klog.Logger, podUID, containerName string) []state.Block
+
+	// GetPodMemory returns the memory allocated by a pod from NUMA nodes
+	GetPodMemory(logger klog.Logger, podUID string) []state.Block
+
+	// GetResourceIsolationLevel returns the isolation level of the container.
+	GetResourceIsolationLevel(pod *v1.Pod, container *v1.Container) cmqos.ResourceIsolationLevel
+
+	// CanAllocateExclusively reports whether the configured policy supports exclusive
+	// assignment of the resource for eligible workloads, regardless of available capacity.
+	CanAllocateExclusively(res v1.ResourceName) bool
 }
 
 type manager struct {
@@ -165,7 +179,15 @@ func NewManager(logger klog.Logger, policyName string, machineInfo *cadvisorapi.
 			if err != nil {
 				return nil, err
 			}
-			policy, err = NewPolicyBestEffort(logger, machineInfo, systemReserved, affinity)
+			// The Windows BestEffort policy follows the CPU manager's NUMA
+			// decision, which it reads through the affinity Store. That requires
+			// the richer AuthoritativeStore interface (implemented by the Windows
+			// cpuFollowingStore); a plain Store is not sufficient.
+			authStore, ok := affinity.(topologymanager.AuthoritativeStore)
+			if !ok {
+				return nil, fmt.Errorf("policy %q requires an AuthoritativeStore affinity", policyTypeBestEffort)
+			}
+			policy, err = NewPolicyBestEffort(logger, machineInfo, systemReserved, authStore)
 			if err != nil {
 				return nil, err
 			}
@@ -358,7 +380,7 @@ func (m *manager) removeStaleState(logger klog.Logger) {
 	activeContainers := make(map[string]map[string]struct{})
 	for _, pod := range activePods {
 		activeContainers[string(pod.UID)] = make(map[string]struct{})
-		for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+		for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
 			activeContainers[string(pod.UID)][container.Name] = struct{}{}
 		}
 	}
@@ -441,7 +463,7 @@ func validateReservedMemory(machineInfo *cadvisorapi.MachineInfo, nodeAllocatabl
 			reservedMemory.Add(memValue)
 		}
 
-		if !(*nodeAllocatableMemory).Equal(*reservedMemory) {
+		if !nodeAllocatableMemory.Equal(*reservedMemory) {
 			return fmt.Errorf("the total amount %q of type %q is not equal to the value %q determined by Node Allocatable feature", reservedMemory.String(), resourceType, nodeAllocatableMemory.String())
 		}
 	}
@@ -489,4 +511,29 @@ func (m *manager) GetAllocatableMemory(_ klog.Logger) []state.Block {
 // GetMemory returns the memory allocated by a container from NUMA nodes
 func (m *manager) GetMemory(_ klog.Logger, podUID, containerName string) []state.Block {
 	return m.state.GetMemoryBlocks(podUID, containerName)
+}
+
+// GetPodMemory returns the memory allocated by a pod from NUMA nodes
+func (m *manager) GetPodMemory(_ klog.Logger, podUID string) []state.Block {
+	return m.state.GetPodMemoryBlocks(podUID)
+}
+
+// GetResourceIsolationLevel returns the isolation level of the container.
+func (m *manager) GetResourceIsolationLevel(pod *v1.Pod, container *v1.Container) cmqos.ResourceIsolationLevel {
+	if len(m.state.GetMemoryBlocks(string(pod.UID), container.Name)) == 0 {
+		return cmqos.ResourceIsolationHost
+	}
+
+	if feature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) && !cmqos.IsContainerEquivalentQOSGuaranteed(container) {
+		return cmqos.ResourceIsolationPod
+	}
+
+	return cmqos.ResourceIsolationContainer
+}
+
+func (m *manager) CanAllocateExclusively(res v1.ResourceName) bool {
+	if res != v1.ResourceMemory && !corev1helper.IsHugePageResourceName(res) {
+		return false
+	}
+	return m.policy.CanAllocateExclusively()
 }
