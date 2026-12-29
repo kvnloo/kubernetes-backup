@@ -2024,6 +2024,123 @@ func TestMonitorNodeHealthUpdateNodeAndPodStatusWithLease(t *testing.T) {
 	}
 }
 
+func TestTryUpdateNodeHealthWithLeaseChanges(t *testing.T) {
+	start := metav1.Date(2015, 1, 1, 12, 0, 0, 0, time.UTC)
+	newLease := func(resourceVersion string, renewTime time.Time) *coordv1.Lease {
+		lease := createNodeLease("node0", metav1.NewMicroTime(renewTime))
+		lease.ResourceVersion = resourceVersion
+		return lease
+	}
+
+	type step struct {
+		after time.Duration
+		// lease is stored in both the cache and the API server, nil keeps the previous one.
+		lease         *coordv1.Lease
+		expectedReady v1.ConditionStatus
+		// expectedLeaseGets is the number of live lease requests in this step when the circuit breaker is on.
+		expectedLeaseGets int
+	}
+	testcases := []struct {
+		name  string
+		steps []step
+	}{
+		{
+			name: "lease changed without a renewal, node is marked Unknown and not checked again",
+			steps: []step{
+				{lease: newLease("50", start.Time), expectedReady: v1.ConditionTrue},
+				{after: 10 * time.Second, lease: newLease("60", start.Time), expectedReady: v1.ConditionTrue},
+				{after: testNodeMonitorGracePeriod + time.Second, expectedReady: v1.ConditionUnknown, expectedLeaseGets: 1},
+				{after: testNodeMonitorGracePeriod + 10*time.Second, expectedReady: v1.ConditionUnknown},
+			},
+		},
+		{
+			name: "node clock set back, node stays Ready while it renews and is marked Unknown when it stops",
+			steps: []step{
+				{lease: newLease("50", start.Add(time.Hour)), expectedReady: v1.ConditionTrue},
+				{after: testNodeMonitorGracePeriod - time.Second, lease: newLease("60", start.Add(testNodeMonitorGracePeriod-time.Second)), expectedReady: v1.ConditionTrue},
+				{after: testNodeMonitorGracePeriod + time.Second, expectedReady: v1.ConditionTrue},
+				{after: 2 * testNodeMonitorGracePeriod, expectedReady: v1.ConditionUnknown, expectedLeaseGets: 1},
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		for _, circuitBreaker := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, circuit breaker %v", tc.name, circuitBreaker), func(t *testing.T) {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeControllerLeaseCircuitBreaker, circuitBreaker)
+				tCtx := ktesting.Init(t)
+				node := &v1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: "node0", CreationTimestamp: start},
+					Status: v1.NodeStatus{
+						Conditions: []v1.NodeCondition{{
+							Type:               v1.NodeReady,
+							Status:             v1.ConditionTrue,
+							LastHeartbeatTime:  start,
+							LastTransitionTime: start,
+						}},
+					},
+				}
+				client := fake.NewClientset(node)
+				nodeController, err := newNodeLifecycleControllerFromClient(
+					tCtx,
+					client,
+					testRateLimiterQPS,
+					testRateLimiterQPS,
+					testLargeClusterThreshold,
+					testUnhealthyThreshold,
+					testNodeMonitorGracePeriod,
+					testNodeStartupGracePeriod,
+					testNodeMonitorPeriod,
+				)
+				if err != nil {
+					t.Fatalf("unexpected error creating the controller: %v", err)
+				}
+
+				for i, step := range tc.steps {
+					nodeController.now = func() metav1.Time { return metav1.NewTime(start.Add(step.after)) }
+					if step.lease != nil {
+						if err := nodeController.syncLeaseStore(step.lease); err != nil {
+							t.Fatalf("step %d: unexpected error updating the lease cache: %v", i, err)
+						}
+						leases := client.CoordinationV1().Leases(v1.NamespaceNodeLease)
+						if i == 0 {
+							_, err = leases.Create(tCtx, step.lease, metav1.CreateOptions{})
+						} else {
+							_, err = leases.Update(tCtx, step.lease, metav1.UpdateOptions{})
+						}
+						if err != nil {
+							t.Fatalf("step %d: unexpected error storing the lease: %v", i, err)
+						}
+					}
+
+					client.ClearActions()
+					node = node.DeepCopy()
+					_, _, ready, err := nodeController.tryUpdateNodeHealth(tCtx, node)
+					if err != nil {
+						t.Fatalf("step %d: unexpected error: %v", i, err)
+					}
+					if ready.Status != step.expectedReady {
+						t.Errorf("step %d: expected Ready=%s, got %s", i, step.expectedReady, ready.Status)
+					}
+					leaseGets := 0
+					for _, action := range client.Actions() {
+						if action.Matches("get", "leases") {
+							leaseGets++
+						}
+					}
+					expectedLeaseGets := step.expectedLeaseGets
+					if !circuitBreaker {
+						expectedLeaseGets = 0
+					}
+					if leaseGets != expectedLeaseGets {
+						t.Errorf("step %d: expected %d live lease requests, got %d", i, expectedLeaseGets, leaseGets)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestMonitorNodeHealthMarkPodsNotReady(t *testing.T) {
 	fakeNow := metav1.Date(2015, 1, 1, 12, 0, 0, 0, time.UTC)
 	table := []struct {
